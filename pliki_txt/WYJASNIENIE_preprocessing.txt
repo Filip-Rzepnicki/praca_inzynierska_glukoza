@@ -1,0 +1,384 @@
+================================================================================
+  WYJASNIENIE PLIKU: preprocessing.py
+  Rola w projekcie: ETAP 3 - przetwarzanie widm przed podaniem do modelu
+================================================================================
+
+CO ROBI TEN PLIK?
+-----------------
+Przetwarza surowe widma reflektancji (po wyborze ROI i selekcji pasm) tak,
+zeby model SVR mogl wykryc subtelny sygnal glukozy. Bez preprocessingu widma
+roznych stezeń wygladają prawie tak samo - roznią sie o ~1-2%.
+
+KLUCZOWA ZASADA (data leakage):
+  fit_transform() - UCZY sie parametrow NA DANYCH TRENINGOWYCH i przeksztalca
+  transform()     - STOSUJE te same parametry na danych testowych
+
+  Dane testowe NIE moga wplywac na parametry (scaler, PCA) - inaczej model
+  "wie" cos o danych testowych przed ich ocena -> sztuczne wyniki.
+
+JAK JEST UZYWANY W PROJEKCIE?
+------------------------------
+main.py importuje:
+  from preprocessing import PreprocessingPipeline, SelectKBestPipeline,
+                            SNVOnlyPipeline, snv, apply_savgol,
+                            numerical_derivative
+
+Uzycie w main.py:
+  pipeline = PreprocessingPipeline(savgol_window=13, pca_variance=0.99, ...)
+  X_train = pipeline.fit_transform(X_train_raw)  <- uczy i przetwarza
+  X_test  = pipeline.transform(X_test_raw)        <- tylko przetwarza
+
+LANCUCH KROKOW:
+  X_raw (N, ~101)
+    -> SNV             -> (N, ~101)  srednia=0, std=1 per widmo
+    -> MinMax          -> (N, ~101)  wartosci w [0,1] per pasmo
+    -> Savitzky-Golay  -> (N, ~101)  wygladzone
+    -> pochodna        -> (N, ~99)   -2 pasma
+    -> PCA             -> (N, k)     k <= 45 komponentow
+
+
+================================================================================
+  FUNKCJA 1: snv(X)
+================================================================================
+
+CO ROBI:
+  Standard Normal Variate - normalizuje kazde widmo niezaleznie.
+  Usuwa roznice w bezwzglednym poziomie jasnosci miedzy probkami.
+
+DLACZEGO POTRZEBNE:
+  Roznce: kat padania swiatla, odleglosc od kuwety, grubosc warstwy cieczy
+  -> dwa pomiary tej samej cieczy w roznych warunkach wyglądają inaczej
+  -> SNV to usuwa zostawiajac tylko KSZTALT widma
+
+WZOR:
+  x_SNV = (x - srednia_wiersza) / std_wiersza
+
+KROK PO KROKU na przykladzie:
+-------------------------------
+
+Dane: X.shape = (16500, 101)
+Przyklad jednego widma (wiersz 0):
+  X[0] = [0.45, 0.46, 0.47, 0.48, ..., 0.52]  <- 101 wartosci
+
+LINIA 63: means = X.mean(axis=1, keepdims=True)
+  -> axis=1 = srednij wzdluz PASM (poziomo), nie wzdluz probek
+  -> means.shape = (16500, 1)
+  -> means[0] = [[0.48]]  <- srednia widma nr 0
+
+LINIA 64: stds = X.std(axis=1, keepdims=True)
+  -> Odchylenie standardowe kazdego widma
+  -> stds[0] = [[0.021]]
+
+LINIA 65: stds = np.where(stds < 1e-10, 1e-10, stds)
+  -> Ochrona przed dzieleniem przez zero
+  -> Jesli std=0 (widmo zupelnie plaskie) -> zamien na 1e-10
+
+LINIA 66: return (X - means) / stds
+  -> Broadcasting: means (16500,1) rozciaga sie do (16500,101)
+  -> Dla wiersza 0: (0.45-0.48)/0.021, (0.46-0.48)/0.021, ...
+  ->              = [-1.43, -0.95, -0.48, 0.0, ..., 1.9]
+
+WYNIK dla wiersza 0: srednia=0, std=1
+WYNIK dla wiersza 1: srednia=0, std=1
+...KAZDE widmo ma teraz te same wlasciwosci statystyczne
+
+POROWNANIE efektu:
+  Przed SNV:
+    Widmo A (dalej od kamery, ciemniejsze): [0.20, 0.21, 0.22]
+    Widmo B (blizej kamery, jaśniejsze):    [0.40, 0.42, 0.44]
+  Po SNV (ten sam ksztalt -> te same wartosci):
+    Widmo A: [-1.22, 0.0, 1.22]
+    Widmo B: [-1.22, 0.0, 1.22]  <- identyczne! Ksztalt zachowany.
+
+
+================================================================================
+  FUNKCJA 2: scale_minmax(X, scaler=None)
+================================================================================
+
+CO ROBI:
+  Skaluje kazde PASMO (kolumne) do zakresu [0, 1].
+  Dziala KOLUMNAMI - odwrotnie niz SNV (ktore dziala wierszami).
+
+DLACZEGO PO SNV:
+  Po SNV wartosci moga byc ujemne i miec rozne zakresy per pasmo.
+  MinMax sprowadza wszystko do [0,1] - normalizacja dla modelu.
+
+KROK PO KROKU:
+--------------
+
+Dane: X.shape = (16500, 101)
+Dla danych TRENINGOWYCH (scaler=None):
+
+LINIA 81: scaler = MinMaxScaler(feature_range=(0, 1))
+LINIA 82: X_scaled = scaler.fit_transform(X)
+  -> Dla kazdego pasma (kolumny j):
+  ->   min_j = min(X[:, j])    <- minimalna wartosc pasma j wsrod wszystkich probek
+  ->   max_j = max(X[:, j])    <- maksymalna
+  ->   X_scaled[:, j] = (X[:, j] - min_j) / (max_j - min_j)
+  -> Te min_j, max_j sa ZAPAMIETANE w obiekcie scaler
+
+Dla danych TESTOWYCH (podajemy gotowy scaler):
+LINIA 84: X_scaled = scaler.transform(X)
+  -> Uzyj min_j, max_j Z TRENINGU (nie liczy nowych!)
+  -> Wartosci testowe moga wyjsc poza [0,1] - to OK, nie przycinamy
+
+DLACZEGO TESTOWE MOGA WYJSC POZA [0,1]:
+  Scaler zna tylko zakres danych treningowych.
+  Jesli test ma troche inna wartosc -> moze byc 1.05 lub -0.02.
+  To jest wlasciwe zachowanie - pokazuje ze test jest "poza" zakresem treningu.
+
+
+================================================================================
+  FUNKCJA 3: apply_savgol(X, window_length=13, polyorder=2)
+================================================================================
+
+CO ROBI:
+  Filtr Savitzky-Golay wygladza widmo spektralne bez gubienia szczytkow.
+
+INTUICJA:
+  Zwykla srednia kroczaca rozmywa piki absorpcji.
+  SavGol dopasowuje WIELOMIAN do okna punktow i zastepuje srodkowy punkt
+  wartoscia z wielomianu -> wygladza szum ale zachowuje ksztalt piku.
+
+KROK PO KROKU na przykladzie:
+-------------------------------
+
+Jedno widmo: [0.10, 0.11, 0.13, 0.15, 0.14, 0.12, 0.11, ...]
+                                 ^ szum ^ (nagle przeskokuje w gore)
+
+LINIA 100: return savgol_filter(X, window_length=13, polyorder=2, axis=1)
+  -> axis=1 = filtruj wzdluz pasm (poziomo), nie wzdluz probek
+  -> window_length=13: bierze 13 sasiadujacych pasm na raz
+  -> polyorder=2: dopasowuje parabolę (stopien 2) do tych 13 punktow
+  -> Srodkowy punkt okna (7. z 13) zastepuje wartosc wynikajaca z paraboly
+
+Efekt:
+  Przed: [0.10, 0.11, 0.13, 0.15, 0.14, 0.12, ...]  <- z szumem
+  Po:    [0.10, 0.11, 0.12, 0.13, 0.13, 0.12, ...]  <- wygladzony
+
+
+================================================================================
+  FUNKCJA 4: numerical_derivative(X)
+================================================================================
+
+CO ROBI:
+  Oblicza pochodna pierwszego rzedu kazdego widma metoda roznic centralnych.
+  Widmo zamiast wartosci reflektancji zawiera teraz ZMIANY (zbocza) widma.
+
+DLACZEGO:
+  Waska absorpcja glukozy jest "zakopana" pod szerokim tlem wody.
+  Pochodna eksponuje gdzie reflektancja zmienia sie szybko
+  i eliminuje wolnozmienne tlo.
+
+WZOR ROZNIC CENTRALNYCH:
+  f'(lambda_i) = (f(lambda_{i+1}) - f(lambda_{i-1})) / 2
+
+KROK PO KROKU na przykladzie:
+-------------------------------
+
+Jedno widmo (5 pasm dla uproszczenia):
+  X[0] = [0.50, 0.52, 0.55, 0.53, 0.48]
+           pas0  pas1  pas2  pas3  pas4
+
+LINIA 116: derivative = (X[:, 2:] - X[:, :-2]) / 2.0
+  -> X[:, 2:]  = pasma od indeksu 2 do konca  = [0.55, 0.53, 0.48]
+  -> X[:, :-2] = pasma od poczatku do -2       = [0.50, 0.52, 0.55]
+  -> (X[:, 2:] - X[:, :-2]) / 2 =
+  ->   (0.55 - 0.50) / 2 = 0.025   <- pochodna przy pasmie 1
+  ->   (0.53 - 0.52) / 2 = 0.005   <- pochodna przy pasmie 2
+  ->   (0.48 - 0.55) / 2 = -0.035  <- pochodna przy pasmie 3
+
+WYNIK: [-0.025, 0.005, -0.035]
+  -> Trzy wartosci zamiast piatki (tracimy 2 pasma: pierwsze i ostatnie)
+  -> 101 pasm -> 99 po pochodnej
+
+INTERPRETACJA:
+  Duza wartosc pochodnej = szybka zmiana reflektancji = zbocze pasma absorpcji
+  Wartosc bliska 0       = stabilna reflektancja = plateau / tlo
+
+
+================================================================================
+  FUNKCJA 5: apply_pca(X, variance_threshold=0.95, pca_model=None, max_components=None)
+================================================================================
+
+CO ROBI:
+  Redukuje wymiarowosc z ~99 pasm do k komponentow glownych.
+  Zachowuje 99% informacji w znacznie mniej wymiarach.
+
+DLACZEGO:
+  - 99 pasm jest silnie skorelowanych (sasiednie pasma similar)
+  - SVR dziala lepiej w nizszym wymiarze
+  - PCA usuwa redundancje i szum
+
+KROK PO KROKU - TRYB TRENINGOWY (pca_model=None):
+---------------------------------------------------
+
+LINIA 134: pca_full = PCA()
+           pca_full.fit(X)
+  -> Wykonaj PELNE PCA (bez limitu komponentow)
+  -> Naucz sie wszystkich 99 komponentow
+  -> Oblicz ile % wariancji wyjasniakazdy komponent
+
+LINIA 140: cumulative_variance = np.cumsum(pca_full.explained_variance_ratio_)
+  -> Zsumuj wariancje kolejno:
+  -> Przyklad: [0.65, 0.82, 0.91, 0.96, 0.98, 0.99, 0.993, ...]
+  ->   Komponent 1: 65%
+  ->   Komponenty 1+2: 82%
+  ->   Komponenty 1+2+3: 91%
+  ->   Komponenty 1+2+3+4: 96%
+  ->   ...
+
+LINIA 141: n_components = np.argmax(cumulative_variance >= 0.99) + 1
+  -> Znajdz PIERWSZY indeks gdzie skumulowana wariancja >= 99%
+  -> Przyklad: indeks 5 (szesty komponent) -> n_components = 6
+  -> +1 bo argmax zwraca indeks (od 0), a chcemy liczbe (od 1)
+
+LINIA 144: if max_components is not None and n_components > max_components:
+               n_components = max_components
+  -> Twardy limit = 45
+  -> Jesli potrzeba 60 komponentow dla 99% wariancji -> utnij do 45
+
+LINIA 148: pca_model = PCA(n_components=6)
+           X_pca = pca_model.fit_transform(X)
+  -> Nowy PCA tylko z 6 komponentami
+  -> fit_transform: naucz i przeksztalc
+  -> X_pca.shape = (16500, 6)  zamiast (16500, 99)
+
+TRYB TESTOWY (pca_model podany):
+  LINIA 153: X_pca = pca_model.transform(X)
+    -> Uzyj komponentow z treningu
+    -> X_test_pca.shape = (n_test, 6)
+
+WYNIK:
+  Tablica (N, k) gdzie k = 6..25 (typowo)
+  k jest automatycznie dobierane tak by wyjasniac >= 99% wariancji
+
+
+================================================================================
+  KLASA: PreprocessingPipeline
+================================================================================
+
+CO ROBI:
+  Laczyschodnie pipeline'u: SNV -> MinMax -> SavGol -> pochodna -> PCA.
+  Zapamietuje stan (scaler, pca_model) do uzycia na danych testowych.
+
+KROK PO KROKU - pelny przyklad:
+---------------------------------
+
+INICJALIZACJA:
+  pipeline = PreprocessingPipeline(
+      savgol_window=13,
+      savgol_polyorder=2,
+      pca_variance=0.99,
+      pca_max_components=45
+  )
+  -> Tworzy obiekt z parametrami
+  -> pipeline.scaler = None (jeszcze nie nauczony)
+  -> pipeline.pca_model = None
+
+FIT_TRANSFORM(X_train_raw):
+  X_train_raw.shape = (12000, 101)
+
+  Krok 1: X = snv(X_train_raw)
+    -> (12000, 101), kazde widmo: mean=0, std=1
+
+  Krok 2: X, self.scaler = scale_minmax(X)
+    -> scaler NAUKA min/max dla kazdego z 101 pasm na 12000 probkach
+    -> X -> (12000, 101), wartosci w [0,1]
+
+  Krok 3: X = apply_savgol(X, 13, 2)
+    -> (12000, 101), wygladzony szum detektora
+
+  Krok 4: X = numerical_derivative(X)
+    -> (12000, 99), pochodna 1. rzedu
+
+  Krok 5: X, self.pca_model, self.n_components, ... = apply_pca(X, 0.99)
+    -> PCA NAUKA komponentow na (12000, 99)
+    -> Wybiera np. k=12 komponentow (99% wariancji)
+    -> X -> (12000, 12)
+    -> self.n_components = 12
+
+  self.is_fitted = True
+  return X   # shape (12000, 12)
+
+TRANSFORM(X_test_raw):
+  X_test_raw.shape = (4500, 101)
+
+  Krok 1: X = snv(X_test_raw)
+    -> SNV jest "bezstanowy" - nie potrzebuje parametrow z treningu
+    -> (4500, 101)
+
+  Krok 2: X, _ = scale_minmax(X, self.scaler)
+    -> UZYJ scalera nauczonego na treningu
+    -> min/max z treningu - NIE liczy nowych wartosci
+
+  Krok 3: apply_savgol(X, 13, 2)
+    -> Tak samo jak na treningu
+
+  Krok 4: numerical_derivative(X)
+    -> (4500, 99)
+
+  Krok 5: apply_pca(X, pca_model=self.pca_model)
+    -> UZYJ PCA nauczonego na treningu (te same 12 komponentow)
+    -> (4500, 12)
+
+  return X   # shape (4500, 12)
+
+
+================================================================================
+  KLASA: SelectKBestPipeline (alternatywna, eksperymentalna)
+================================================================================
+
+CO ROBI:
+  Zamiast PCA wybiera k ORYGINALNYCH pasm o najwyzszej korelacji z etykieta.
+
+ROZNICA vs PCA:
+  PCA        -> nowe "abstrakcyjne" cechy (kombinacje pasm)
+  SelectKBest -> zachowane oryginalne pasma (mozna powiedziec "pasmo 870nm
+                 jest wazne dla glukozy")
+
+WYNIK W PRACY:
+  SelectKBest k=20: R²= -0.746 (GORSZE niz PCA!)
+  SelectKBest k=50: R²= -0.109
+  -> PCA wygrywa bo redukuje korelacje miedzy pasmami
+
+
+================================================================================
+  KLASA: SNVOnlyPipeline (eksperymentalna)
+================================================================================
+
+CO ROBI:
+  Minimalny pipeline: tylko SNV + opcjonalnie MinMax.
+  Uzyty do eksperymentu "Water Peak" (pasmo 900-970nm, tylko 15 pasm).
+  Przy tak malej liczbie pasm Savgol/pochodna/PCA nie mialy sensu.
+
+WYNIK W PRACY:
+  SVR + WaterPeak: R²= -0.737 (bardzo zle!)
+  -> Waska selekcja pasm nie wystarczy bez pelnego preprocessingu
+
+
+================================================================================
+  PODSUMOWANIE EFEKTOW PREPROCESSINGU
+================================================================================
+
+Dane wejsciowe:  X_raw (12000, 101)  <- surowa reflektancja [0..1.5]
+                     |
+         SNV         v
+                 (12000, 101)  <- kazde widmo: mean=0, std=1
+                     |
+        MinMax       v
+                 (12000, 101)  <- kazde pasmo: min=0, max=1
+                     |
+        SavGol       v
+                 (12000, 101)  <- wygladzony szum detektora
+                     |
+       Pochodna      v
+                 (12000, 99)   <- -2 pasma, eksponuje zbocza pasm
+                     |
+          PCA        v
+                 (12000, k)    <- k=10..25 komponentow, >99% wariancji
+                     |
+                     v
+         Wejscie do SVR: (12000, k)
+
+================================================================================

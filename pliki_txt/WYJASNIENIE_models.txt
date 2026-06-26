@@ -1,0 +1,389 @@
+================================================================================
+  WYJASNIENIE PLIKU: models.py
+  Rola w projekcie: ETAP 4 - trening i ewaluacja modeli predykcyjnych
+================================================================================
+
+CO ROBI TEN PLIK?
+-----------------
+Trenuje modele uczenia maszynowego przewidujace stezenie glukozy i ocenia
+ich dokladnosc. Model GLOWNY pracy to SVR (Support Vector Regression) z jadrem RBF.
+
+JAK JEST UZYWANY W PROJEKCIE?
+------------------------------
+main.py importuje:
+  from models import train_and_evaluate
+
+Uzycie w main.py:
+  results = train_and_evaluate(
+      X_train, y_train,   <- dane treningowe (Z mixup)
+      X_test, y_test,     <- dane testowe
+      model_type='svr',
+      X_cv=X_train_cv,    <- dane CV (BEZ mixup)
+      y_cv=y_train_cv,
+      groups_cv=groups_cv <- stezenia jako grupy
+  )
+
+KLUCZOWA IDEA PODZIALU DANYCH:
+  X_train_cv, y_train_cv  <- oryginalne probki, BEZ augmentacji Mixup
+                             uzywane przez GridSearchCV i cross-validation
+                             -> UCZCIWA ocena zdolnosci interpolacji
+
+  X_train, y_train        <- oryginalne + Mixup = pelny zbior treningowy
+                             uzywany do FINALNEGO treningu modelu
+                             -> wiecej danych = lepszy model
+
+Dlaczego CV nie na danych z Mixup:
+  Mixup tworzy syntetyczne interpolacje miedzy stezeniami. Gdybysmy walidowali
+  na danych z Mixup, model by "widzial" syntetyczne wersje tego co ma przewidziec
+  -> zbyt optymistyczne wyniki CV.
+
+
+================================================================================
+  FUNKCJA: _make_cv(groups, n_splits=5)
+================================================================================
+
+CO ROBI:
+  Tworzy odpowiedni obiekt do podziau na foldy CV.
+  Zwraca GroupKFold gdy podano grupy, inaczej zwykly KFold.
+
+DLACZEGO GROUPKFOLD:
+  Problem z KFold dla naszych danych:
+    Mamy 8 stezeń treningowych, kazde po 1500 probek.
+    KFold moze rozdzielic probki z tego samego stezenia:
+      fold 1 val: probki 1-300 ze stezenia 8%
+      fold 1 train: probki 301-1500 ze stezenia 8%
+    -> Walidacja jest latwa bo trening ma prawie te same probki!
+    -> Wyniki CV sa zbyt optymistyczne (overfitting na stezeniu)
+
+  GroupKFold rozwiazuje problem:
+    Grupy = stezenia. Cale stezenie ALBO jest w treningu ALBO w walidacji.
+    fold 1 val: WSZYSTKIE probki 0%, 20%  (2 stezenia)
+    fold 1 train: pozostale 6 stezeń
+    -> Walidacja testuje czy model "umie interpolowac"
+
+KROK PO KROKU:
+--------------
+
+Przyklad: groups = [0,0,0,..., 4,4,4,..., 8,8,..., 20,20,...]
+  -> Grupy: 0%, 4%, 8%, 10%, 12%, 16%, 18%, 20%
+
+LINIA 28: n_unique = len(np.unique(groups)) = 8
+
+LINIA 29: return GroupKFold(n_splits=min(5, 8)) = GroupKFold(n_splits=5)
+
+Podzial GroupKFold na 5 foldow (8 stezeń / 5 foldow):
+  Fold 1: train=[4,8,10,12,16,18]%  val=[0,20]%
+  Fold 2: train=[0,8,10,12,16,20]%  val=[4,18]%
+  Fold 3: train=[0,4,10,12,18,20]%  val=[8,16]%
+  Fold 4: train=[0,4,8,16,18,20]%   val=[10,12]%
+  Fold 5: train=[0,4,8,10,12,20]%   val=[16,18]%
+
+  Kazde stezenie pojawia sie w walidacji DOKLADNIE RAZ
+
+
+================================================================================
+  FUNKCJA: evaluate_model(y_true, y_pred)
+================================================================================
+
+CO ROBI:
+  Oblicza 3 metryki porownujace prawdziwe i przewidziane stezenia.
+
+METRYKI:
+  RMSE = sqrt(mean((y_pred - y_true)^2))
+    -> Blad sredniokwadratowy w [% glukozy]
+    -> Karze duze bledy (kwadratowanie)
+    -> Np. RMSE=3.6 oznacza: sredni blad to ~3.6 punktu procentowego
+
+  R2 = 1 - sum((y_pred - y_true)^2) / sum((y_mean - y_true)^2)
+    -> R2=1.0: idealny model
+    -> R2=0.0: rownie dobrze jakbysmy przewidywali srednia
+    -> R2<0.0: model GORSZY niz przewidywanie sredniej (zle!)
+    -> R2=0.48: model wyjasnial 48% zmiennosci stezen
+
+  MAE = mean(|y_pred - y_true|)
+    -> Sredni blad bezwzgledny [% glukozy]
+    -> Odporny na wartosci odstajace (brak kwadratu)
+
+PRZYKLAD:
+  y_true = [2.0, 2.0, 6.0, 14.0]  <- prawdziwe stezenia
+  y_pred = [5.1, 4.8, 7.8, 14.7]  <- predykcje SVR
+
+  RMSE = sqrt(((5.1-2)^2 + (4.8-2)^2 + (7.8-6)^2 + (14.7-14)^2) / 4)
+       = sqrt((9.61 + 7.84 + 3.24 + 0.49) / 4)
+       = sqrt(5.30) = 2.30
+
+
+================================================================================
+  FUNKCJA: kfold_cross_validation(model, X, y, n_splits=5, groups=None)
+================================================================================
+
+CO ROBI:
+  Wykonuje k-krotna walidacje krzyzowa i zwraca srednie metryki.
+
+DLACZEGO RECZNA PETLA (zamiast cross_val_score z sklearn):
+  - Potrzebujemy pelnej kontroli: klonowanie modelu, raportowanie per fold
+  - cross_val_score nie obsluguje dobrze naszego GroupKFold z parametrem groups
+
+KROK PO KROKU na przykladzie:
+-------------------------------
+
+Dane: X.shape = (12000, 12), y = [0,0,...,4,4,...,20,20]
+      groups = y (stezenia jako grupy)
+      model = SVR(C=100, epsilon=0.05, gamma='scale')
+
+LINIA 46: cv = GroupKFold(n_splits=5)
+
+LINIA 49: splits = cv.split(X, y, groups)
+  -> Zwraca iterator podzialow
+  -> 5 par (train_indices, val_indices)
+
+FOLD 1:
+LINIA 51: train_idx = [indeksy probek 4%, 8%, 10%, 12%, 16%, 18%]
+           val_idx   = [indeksy probek 0%, 20%]
+
+LINIA 53: X_train = X[train_idx]  <- ksztalt (9000, 12) - 6 stezeń * 1500
+           y_train = y[train_idx]
+
+LINIA 54: X_val = X[val_idx]      <- ksztalt (3000, 12) - 2 stezenia * 1500
+           y_val = y[val_idx]
+
+LINIA 56: from sklearn.base import clone
+           fold_model = clone(model)
+  -> KLON modelu = nowy, nienauczony model z tymi samymi hiperparametrami
+  -> Kazdy fold trenuje od zera (inaczej "pamietaloby" poprzedni fold)
+
+LINIA 57: fold_model.fit(X_train, y_train)
+  -> Trenuj na 6 stezeniach
+
+LINIA 59: y_pred = fold_model.predict(X_val)
+  -> Przewiduj dla 2 stezeń testowych (0% i 20%)
+
+LINIA 60: metrics = evaluate_model(y_val, y_pred)
+  -> Np. RMSE=4.2, R2=0.18, MAE=3.1
+
+FOLDY 2-5: podobnie, inne pary stezeń w walidacji
+
+LINIA 69: avg_metrics = {
+  'RMSE': np.mean([4.2, 3.8, 5.1, 4.0, 3.9]),  <- srednia po foldach
+  'RMSE_std': np.std([4.2, 3.8, 5.1, 4.0, 3.9])  <- rozrzut miedzy foldami
+  ...
+}
+
+WYNIK:
+  avg_metrics['RMSE']     = 4.2    <- sredni blad w krosswalidacji
+  avg_metrics['RMSE_std'] = 0.46   <- zmiennosc miedzy foldami
+  avg_metrics['R2']       = 0.18   <- sredni R2
+
+
+================================================================================
+  FUNKCJA: _build_svr(X_train, y_train, verbose, X_cv, y_cv, groups_cv)
+================================================================================
+
+CO ROBI:
+  Przeszukuje siatke hiperparametrow SVR i zwraca najlepszy model.
+
+SVR (Support Vector Regression) z jadrem RBF:
+  - Szuka funkcji ktora miesci sie w "tubie" epsilon wokol danych
+  - Jądro RBF: K(x,y) = exp(-gamma * ||x-y||^2) - mierzy podobienstwo probek
+  - Hiperparametry C, epsilon, gamma steruja ksztaltem i zloszonoscia modelu
+
+SIATKA HIPERPARAMETROW:
+  C:       [10, 50, 100, 200]     <- kara za wyjscie poza tube
+  epsilon: [0.01, 0.05, 0.1, 0.2] <- szerokosc tuby [% glukozy]
+  gamma:   ['scale', 'auto', 0.005, 0.01]
+
+  Lacznie: 4 * 4 * 4 = 64 kombinacje
+  Walidacja: 5 foldow GroupKFold
+  Laczne dopasowania: 64 * 5 = 320 treningow SVR
+
+ZNACZENIE PARAMETROW:
+  C=10 (male): silna regularyzacja, model "gladki", toleruje wiecej bledow
+  C=200 (duze): slaba regularyzacja, model "dopasowany", moze przeuczyc
+
+  epsilon=0.01: waska tuba - nawet maly blad jest karany
+  epsilon=0.2:  szeroka tuba - bledy < 0.2% ignorowane
+
+  gamma='scale': gamma = 1/(n_features * Var(X)) - automatyczne
+  gamma=0.005:   waska bania RBF - model "patrzy" tylko na bliskie probki
+
+KROK PO KROKU:
+--------------
+
+LINIA 90-91: Uzyj danych CV (bez Mixup) do GridSearchCV
+  -> X_gs = X_cv = (12000, 12)  <- oryginalne probki bez syntetycznych
+
+LINIA 107: cv = GroupKFold(n_splits=5)
+
+LINIA 108: grid = GridSearchCV(
+    SVR(kernel='rbf'),   <- bazowy model
+    param_grid,          <- siatka 64 kombinacji
+    cv=cv,               <- GroupKFold
+    scoring='r2',        <- optymalizuj R2 (im wyzszy tym lepiej)
+    n_jobs=-1            <- uzyj wszystkich rdzeni CPU
+)
+
+LINIA 112: grid.fit(X_gs, y_gs, groups=groups_cv)
+  -> Trenuj 320 modeli (64 kombinacje * 5 foldow)
+  -> Dla kazdej kombinacji: sredni R2 z 5 foldow
+  -> Wybierz kombinacje z najwyzszym srednim R2
+
+LINIA 115: print(grid.best_params_)
+  -> Np. {'C': 100, 'epsilon': 0.05, 'gamma': 'scale'}
+     -> To najlepsza kombinacja z 64 testowanych
+
+LINIA 118: return grid.best_estimator_, model_name
+  -> Zwroc MODEL juz dopasowany na PELNYCH X_gs (nie tylko na foldach)
+  -> best_estimator_ = SVR(C=100, epsilon=0.05, gamma='scale') nauczone na X_gs
+
+
+================================================================================
+  FUNKCJA: train_and_evaluate(...) - GLOWNA FUNKCJA MODULU
+================================================================================
+
+CO ROBI:
+  Orchestruje caly proces: buduje model -> CV -> finalny trening -> ewaluacja.
+
+KROK PO KROKU - pelny przyklad:
+---------------------------------
+
+Wywolanie z main.py:
+  results = train_and_evaluate(
+      X_train=X_train_aug,  # (15500, 12) - oryginalne + Mixup
+      y_train=y_train_aug,
+      X_test=X_test,        # (4500, 12)
+      y_test=y_test,
+      model_type='svr',
+      X_cv=X_train_cv,      # (12000, 12) - oryginalne BEZ Mixup
+      y_cv=y_train_cv,
+      groups_cv=y_train_cv  # stezenia jako grupy
+  )
+
+KROK 1: Budowanie modelu
+  LINIA 436-441: model, model_name = _build_svr(
+      X_train_aug, y_train_aug, verbose,
+      X_cv=X_train_cv, y_cv=y_train_cv, groups_cv=y_train_cv
+  )
+  -> GridSearchCV na X_cv (12000 probek BEZ mixup)
+  -> Zwraca najlepszy SVR: np. SVR(C=100, epsilon=0.05, gamma='scale')
+  -> Model jest juz wstepnie nauczone na X_cv (przez GridSearchCV)
+
+KROK 2: Cross-validation (uczciwa ocena)
+  LINIA 448-456: cv_metrics = kfold_cross_validation(
+      model, X_cv, y_cv, n_splits=5, groups=groups_cv
+  )
+  -> 5 foldow GroupKFold na ORYGINALNYCH danych (bez Mixup)
+  -> Wynik np: RMSE=4.37, R2=0.18, MAE=3.20
+  -> To UCZCIWA ocena: model testowany na stezeniach ktorych nie widzial
+
+KROK 3: Finalny trening na pelnych danych (z Mixup)
+  LINIA 459: model.fit(X_train_aug, y_train_aug)
+  -> Trenuj na (15500, 12) - oryginalne 12000 + 3500 syntetycznych Mixup
+  -> Mixup "wypelnia przestrzen" miedzy stezeniami -> lepszy model
+
+KROK 4: Ewaluacja na zbiorze treningowym (kontrola przeuczenia)
+  LINIA 462: y_pred_train = model.predict(X_train_aug)
+  LINIA 463: train_metrics = evaluate_model(y_train_aug, y_pred_train)
+  -> Np. RMSE=1.12, R2=0.968
+  -> Wysoki R2 na treningu to oczekiwane (model widzial te dane)
+  -> Jesli R2_train >> R2_test to model jest przeuczony
+
+KROK 5: Ewaluacja na zbiorze testowym (wlasciwa ocena)
+  LINIA 472: y_pred = model.predict(X_test)
+  LINIA 473: test_metrics = evaluate_model(y_test, y_pred)
+  -> Np. RMSE=3.67, R2=0.46
+  -> To KLUCZ: czy model umie przewidziec stezenia ktorych nie widzial
+
+KROK 6: Predykcje per stezenie testowe
+  LINIA 482-491:
+    dla 2%:
+      pred_conc = y_pred[y_test == 2.0]  <- wszystkie predykcje dla 2%
+      -> pred_conc.mean() = 5.1   <- model przewiduje za duzo!
+      -> pred_conc.std()  = 3.9   <- duzy rozrzut
+
+    dla 6%:
+      -> pred_conc.mean() = 7.8, std=2.6
+
+    dla 14%:
+      -> pred_conc.mean() = 14.7, std=2.3  <- najdokladniejsze bo blisko srodka
+
+WYNIK (slownik results):
+  {
+    'model': <nauczony SVR>,
+    'model_name': 'SVR (RBF)',
+    'cv_metrics':    {'RMSE': 4.37, 'R2': 0.18, ...},
+    'train_metrics': {'RMSE': 1.12, 'R2': 0.97, ...},
+    'test_metrics':  {'RMSE': 3.67, 'R2': 0.46, ...},
+    'per_concentration': {
+        2.0:  {'mean': 5.1, 'std': 3.9, 'true': 2.0},
+        6.0:  {'mean': 7.8, 'std': 2.6, 'true': 6.0},
+        14.0: {'mean': 14.7, 'std': 2.3, 'true': 14.0}
+    },
+    ...
+  }
+
+
+================================================================================
+  INNE MODELE (krotki opis)
+================================================================================
+
+_build_pls():
+  PLS (Partial Least Squares) - klasyka chemometrii NIR
+  Szuka "latentnych zmiennych" maximalizujacych kowariancje z etykieta
+  Wynik w pracy: R2_test = -0.757 (GORSZY niz srednia!)
+  Dlaczego? PLS jest liniowy i zaklada ze signal glukozy jest dominujacy.
+            W zakresie VNIR signal jest zbyt slaby dla PLS.
+
+_build_rf():
+  Random Forest - zbior drzew decyzyjnych
+  Problem: drzewa NIE ekstrapoluja, tylko interpoluja miedzy widzianymi wartosciami
+  Np. jesli najwyzsze treningowe stezenie = 20%, model nigdy nie przewidzi 21%
+  Wynik: R2_test = -0.755
+
+_build_gb():
+  Gradient Boosting - sekwencja drzew, kazde naprawia bledy poprzedniego
+  Ten sam problem z ekstrapolacja co RF
+  Wynik: R2_test = -0.770
+
+_build_mlp():
+  MLP - wielowarstwowa siec neuronowa (3 warstwy, aktywacja ReLU)
+  Lepszy niz modele drzewiaste ale gorszy niz SVR
+  Wynik: R2_test = 0.127 (przynajmniej > 0, ale slabe)
+
+_build_cnn():
+  Zaimplementowany w cnn_model.py, tutaj wywolywany wewnatrz _build_voting_svr_cnn
+  Testuje 3 konfiguracje architektury przez CV i wybiera najlepsza
+
+_build_voting_svr_cnn():
+  VotingRegressor = srednia arytmetyczna predykcji SVR i CNN
+  predykcja_final = 0.5 * predykcja_SVR + 0.5 * predykcja_CNN
+  Nieco lepszy niz sam SVR (R2=0.50 vs 0.46 dla 500 sub-ROI)
+  W pracy glownej ZAKOMENTOWANY (uzywamy tylko SVR)
+
+
+================================================================================
+  DIAGRAM CALEGO PROCESU W MODELS.PY
+================================================================================
+
+  train_and_evaluate()
+         |
+         +---> _build_svr()
+         |         |
+         |         +---> GridSearchCV (64 kombinacje * 5 foldow = 320 fitow)
+         |         |     uzywa X_cv (BEZ mixup) + GroupKFold
+         |         |
+         |         +---> Zwraca: najlepszy SVR (np. C=100, eps=0.05)
+         |
+         +---> kfold_cross_validation()
+         |     uzywa X_cv + GroupKFold(5)
+         |     zwraca: CV RMSE=4.37, R2=0.18
+         |
+         +---> model.fit(X_train_aug)
+         |     finalne uczenie na PELNYCH danych (Z mixup)
+         |
+         +---> model.predict(X_train_aug) -> train_metrics
+         |
+         +---> model.predict(X_test) -> test_metrics
+         |
+         +---> Zwraca slownik results
+
+================================================================================

@@ -1,0 +1,234 @@
+==============================================================================
+  PREPROCESSING – SZCZEGÓŁOWE WYJAŚNIENIE Z PRZYKŁADAMI
+==============================================================================
+
+Masz widmo: 448 liczb opisujących ile światła odbiła próbka przy każdej
+długości fali. Zanim podasz to do SVR/MLP, musisz "wyczyścić" te dane.
+Poniżej każdy krok z prostym przykładem liczbowym.
+
+------------------------------------------------------------------------------
+6.1. SNV (Standard Normal Variate)
+------------------------------------------------------------------------------
+
+PROBLEM KTÓRY ROZWIĄZUJE:
+  Wyobraź sobie że skanujesz tę samą próbkę rano i po południu.
+  Rano lampa świeciła mocniej → wszystkie wartości są o 20% wyższe.
+  Model widziałby dwa "różne" widma, choć to ta sama próbka glukozy.
+
+JAK DZIAŁA (na jednym widmie – jednym wierszu):
+  Masz widmo 5 pasm: [0.6, 0.8, 1.0, 0.7, 0.9]
+
+  Krok 1 – oblicz średnią widma:
+    mean = (0.6 + 0.8 + 1.0 + 0.7 + 0.9) / 5 = 4.0 / 5 = 0.80
+
+  Krok 2 – oblicz odchylenie standardowe widma:
+    odchylenia od średniej: [-0.2, 0.0, +0.2, -0.1, +0.1]
+    std = sqrt((0.04 + 0.00 + 0.04 + 0.01 + 0.01) / 5) = sqrt(0.02) ≈ 0.141
+
+  Krok 3 – standaryzuj każdą wartość: (wartość - mean) / std
+    pasmo 1: (0.6 - 0.80) / 0.141 = -1.41
+    pasmo 2: (0.8 - 0.80) / 0.141 =  0.00
+    pasmo 3: (1.0 - 0.80) / 0.141 = +1.41
+    pasmo 4: (0.7 - 0.80) / 0.141 = -0.71
+    pasmo 5: (0.9 - 0.80) / 0.141 = +0.71
+
+  Wynik SNV: [-1.41, 0.00, +1.41, -0.71, +0.71]
+  → średnia = 0, odchylenie standardowe = 1
+
+CO TO DAJE:
+  To samo widmo po południu (20% jaśniej): [0.72, 0.96, 1.20, 0.84, 1.08]
+  Po SNV da DOKŁADNIE ten sam wynik: [-1.41, 0.00, +1.41, -0.71, +0.71]
+  Bo SNV patrzy tylko na KSZTAŁT widma, nie na jego bezwzględną jasność.
+
+WAŻNE: SNV działa WIERSZAMI – każde widmo (każdy wiersz w tabeli)
+standaryzuje osobno, niezależnie od innych widm.
+
+------------------------------------------------------------------------------
+6.2. MinMax Scaling
+------------------------------------------------------------------------------
+
+PROBLEM KTÓRY ROZWIĄZUJE:
+  Po SNV wartości są w różnych zakresach dla różnych pasm.
+  Pasmo przy 900 nm może mieć zakres [-3, +3], a przy 1000 nm zakres [-0.5, +0.5].
+  SVR i MLP są wrażliwe na skalę cech – cechy o większym zakresie dominują.
+
+JAK DZIAŁA (na jednej kolumnie – jednym paśmie, dla wszystkich widm):
+  Masz pasmo λ=900nm dla 4 widm treningowych: [0.2, 0.8, 0.5, 1.1]
+
+  min = 0.2,  max = 1.1
+
+  Skalowanie: (wartość - min) / (max - min)
+    0.2 → (0.2 - 0.2) / (1.1 - 0.2) = 0.0 / 0.9 = 0.00
+    0.8 → (0.8 - 0.2) / (1.1 - 0.2) = 0.6 / 0.9 = 0.67
+    0.5 → (0.5 - 0.2) / (1.1 - 0.2) = 0.3 / 0.9 = 0.33
+    1.1 → (1.1 - 0.2) / (1.1 - 0.2) = 0.9 / 0.9 = 1.00
+
+  Wynik: [0.00, 0.67, 0.33, 1.00] – wartości w przedziale [0, 1]
+
+KLUCZOWA ZASADA – OCHRONA PRZED WYCIEKIEM:
+  min i max są zapamiętywane Z DANYCH TRENINGOWYCH (fit_transform).
+  Na zbiorze testowym używamy tych samych min/max (tylko transform).
+
+  Dlaczego? Bo w realu nie znasz "przyszłych" danych testowych.
+  Gdybyś liczył min/max z danych testowych, model "widziałby przyszłość"
+  i wyniki byłyby sztucznie zawyżone (data leakage).
+
+------------------------------------------------------------------------------
+6.3. Filtr Savitzky-Golay
+------------------------------------------------------------------------------
+
+PROBLEM KTÓRY ROZWIĄZUJE:
+  Widmo hiperspektralne ma szum – każde pasmo ma losowe drgania ±1-2%.
+  Te drgania utrudniają modelowi znalezienie prawdziwego sygnału glukozy.
+
+PORÓWNANIE Z PROSTĄ ŚREDNIĄ KROCZĄCĄ:
+  Zwykła średnia krocząca (okno 5): każdy punkt zastępujesz średnią z 5 sąsiadów.
+  Problem: rozmywa ostre piki (np. charakterystyczne piki absorpcji glukozy).
+
+  Savitzky-Golay jest mądrzejszy: DOPASOWUJE wielomian do 13 sąsiednich punktów,
+  a potem bierze wartość wielomianu w środku okna.
+
+PRZYKŁAD (okno 5 pasm, wielomian 2. stopnia):
+  Oryginalne pasma: [0.50, 0.52, 0.80, 0.51, 0.53]
+                                   ↑ ten punkt to prawdziwy pik sygnału
+
+  Zwykła średnia z 5: (0.50+0.52+0.80+0.51+0.53)/5 = 0.572  ← pik "rozmyty"
+
+  Savitzky-Golay dopasowuje parabole do tych 5 punktów.
+  Parabola "wie" że środkowy punkt to pik, i daje wartość ≈ 0.80  ← pik zachowany
+
+CO TO DAJE:
+  Szum (losowe małe drgania) → wygładzony
+  Prawdziwe piki absorpcji  → zachowane kształty i pozycje
+
+  To ważne, bo model SVR/MLP uczy się właśnie z tych kształtów pikow.
+
+------------------------------------------------------------------------------
+6.4. Pochodna 1. rzędu (metoda różnic centralnych)
+------------------------------------------------------------------------------
+
+PROBLEM KTÓRY ROZWIĄZUJE:
+  Widmo może mieć "bazową linię" – wolnozmienne tło, które nie zależy od glukozy,
+  a pochodzi np. od rozproszenia w kuwecie czy temperaturze.
+  To tło przesuwa całe widmo w górę/dół i myli model.
+
+WZÓR: f'(x) ≈ (f(x+1) - f(x-1)) / 2
+
+PRZYKŁAD (widmo 6 pasm):
+  Pasma:   [0.5,  0.7,  1.0,  0.8,  0.6,  0.4]
+  Indeksy:   0     1     2     3     4     5
+
+  Pochodna w punkcie 1: (f(2) - f(0)) / 2 = (1.0 - 0.5) / 2 = +0.25
+  Pochodna w punkcie 2: (f(3) - f(1)) / 2 = (0.8 - 0.7) / 2 = +0.05
+  Pochodna w punkcie 3: (f(4) - f(2)) / 2 = (0.6 - 1.0) / 2 = -0.20
+  Pochodna w punkcie 4: (f(5) - f(3)) / 2 = (0.4 - 0.8) / 2 = -0.20
+
+  Wynik: [+0.25, +0.05, -0.20, -0.20]  ← 4 wartości (skrócone o 2!)
+
+DLACZEGO SKRACA O 2 PASMA:
+  Dla punktu 0 nie ma f(-1), dla punktu 5 nie ma f(6).
+  Dlatego wynik ma długość: 448 - 2 = 446 pasm.
+
+CO TO DAJE:
+  Stała bazowa linia (np. wszystkie wartości +0.3 wyżej) → pochodna = 0 (znika!)
+  Pik glukozy (lokalne wzniesienie) → pochodna pokazuje jego zbocza (+/-)
+
+  Model zamiast patrzeć "jak wysokie jest widmo" patrzy "jak szybko się zmienia" –
+  to bardziej charakterystyczne dla konkretnych cząsteczek chemicznych.
+
+------------------------------------------------------------------------------
+6.5. PCA (Principal Component Analysis)
+------------------------------------------------------------------------------
+
+PROBLEM KTÓRY ROZWIĄZUJE:
+  Po wszystkich poprzednich krokach masz ~446 pasm (po pochodnej).
+  Ale sąsiednie pasma są prawie identyczne! (korelacja > 0.99)
+  Np. pasmo 900nm i 901nm mierzą prawie to samo.
+
+  Podanie 446 prawie-identycznych liczb do SVR to:
+  a) wolne obliczenia (przekleństwo wymiaru)
+  b) model może się "zgubić" w redundancji
+
+JAK DZIAŁA PCA – INTUICJA:
+  Wyobraź sobie chmurę punktów w przestrzeni 3D.
+  PCA znajduje kierunki, w których ta chmura jest "najszersza" (największa wariancja).
+  Pierwszy kierunek (PC1) – kierunek największego rozrzutu.
+  Drugi kierunek (PC2) – kierunek największego rozrzutu prostopadły do PC1.
+  Itd.
+
+PRZYKŁAD LICZBOWY (2 pasma → 1 składowa):
+  Masz 4 widma opisane 2 pasmami:
+    widmo A: [1.0, 1.1]
+    widmo B: [2.0, 2.2]
+    widmo C: [3.0, 2.9]
+    widmo D: [4.0, 4.1]
+
+  Oba pasma są silnie skorelowane (gdy jedno rośnie, drugie też).
+  PCA znajdzie kierunek [0.71, 0.71] (po przekątnej).
+
+  Rzut każdego widma na ten kierunek:
+    A: 1.0*0.71 + 1.1*0.71 = 1.49
+    B: 2.0*0.71 + 2.2*0.71 = 2.98
+    C: 3.0*0.71 + 2.9*0.71 = 4.18
+    D: 4.0*0.71 + 4.1*0.71 = 5.73
+
+  Wynik: 4 liczby zamiast 4×2 = 8 liczb. Straciliśmy bardzo mało informacji!
+
+W TWOIM PROJEKCIE:
+  - Zaczynamy od ~446 pasm
+  - PCA_VARIANCE = 0.99 → zachowaj składowe dające łącznie 99% wariancji
+  - PCA_MAX_COMPONENTS = 45 → maksymalnie 45 składowych
+  - W praktyce wychodzi zwykle 15-35 składowych
+
+  Zamiast wektora 446 liczb → wektor ~20 liczb, który niesie 99% informacji!
+
+OCHRONA PRZED WYCIEKIEM (jak w MinMax):
+  PCA uczy się (fit) TYLKO na danych treningowych.
+  Na testowych tylko stosuje (transform) – używa tych samych osi co z treningu.
+
+  Gdybyś robił PCA na całym zbiorze (train+test razem), model "wiedziałby"
+  coś o kształcie danych testowych jeszcze przed predykcją → data leakage.
+
+------------------------------------------------------------------------------
+KOLEJNOŚĆ KROKÓW W TWOIM PIPELINE'IE
+------------------------------------------------------------------------------
+
+Wejście: (N_subroi, 448)  – surowe widma
+
+  ↓ SNV            → standaryzuje każde widmo osobno (usuwa efekty jasności)
+  ↓                  (N_subroi, 448)
+
+  ↓ MinMax         → skaluje każde pasmo do [0,1] (na podstawie treningu)
+  ↓                  (N_subroi, 448)
+
+  ↓ Savitzky-Golay → wygładza szum, zachowuje kształty pików
+  ↓                  (N_subroi, 448)
+
+  ↓ Pochodna       → eksponuje zmiany, usuwa bazową linię
+  ↓                  (N_subroi, 446)  ← skrócone o 2
+
+  ↓ PCA            → redukuje wymiar do ~20-35 składowych
+  ↓                  (N_subroi, ~20-35)
+
+Wyjście → trafia do SVR / MLP jako cechy wejściowe
+
+------------------------------------------------------------------------------
+DLACZEGO TA KOLEJNOŚĆ MA SENS
+------------------------------------------------------------------------------
+
+1. SNV najpierw – usuwa różnice w jasności zanim cokolwiek innego zrobimy.
+   Gdybyśmy robili MinMax przed SNV, różne jasności zakłócałyby skalowanie.
+
+2. MinMax po SNV – teraz wszystkie widma mają podobny "poziom", więc
+   min/max per pasmo są stabilne.
+
+3. Savitzky-Golay po skalowaniu – wygładzamy już czyste, znormalizowane dane.
+
+4. Pochodna po wygładzeniu – gdybyśmy liczyli pochodną z zaszumionego widma,
+   szum bardzo by się wzmocnił (pochodna amplifikuje szybkie zmiany).
+   Po wygładzeniu SG pochodna daje czysty sygnał zmian.
+
+5. PCA na końcu – redukuje wymiar z już przetworzonych danych.
+   Składowe PCA mają sensowną interpretację tylko na wyczyszczonych danych.
+
+==============================================================================

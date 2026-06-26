@@ -1,0 +1,1218 @@
+================================================================================
+  OPIS DZIAŁANIA PIPELINE'U HSI + AI (predykcja stężenia glukozy)
+  Plik: OPIS_PIPELINE.txt
+================================================================================
+
+Plik opisuje krok po kroku, jak działa kod zawarty w:
+  main.py, data_loader.py, roi_extraction.py, preprocessing.py,
+  models.py, cnn_model.py
+
+================================================================================
+  SPIS TREŚCI
+================================================================================
+
+  1. Struktura katalogów i format plików wejściowych
+  2. Przegląd całego przepływu danych (diagram ogólny)
+  3. Etap 1 – Ładowanie danych (data_loader.py)
+  4. Etap 2 – Kalibracja radiometryczna
+  5. Etap 3 – Ekstrakcja ROI i augmentacja sub-ROI (roi_extraction.py)
+  6. Etap 4 – Selekcja pasm spektralnych
+  7. Etap 5 – Preprocessing (preprocessing.py)
+  8. Etap 6 – Podział train/test i opcjonalny test-leak
+  9. Etap 7 – Augmentacja Mixup
+ 10. Etap 8 – Trening modelu SVR (models.py)
+ 11. Etap 9 – Ewaluacja i zapis wyników
+ 12. Warianty pipeline'u (co się zmienia między wariantami 1–10)
+ 13. Zarządzanie pamięcią RAM
+
+
+================================================================================
+  1. STRUKTURA KATALOGÓW I FORMAT PLIKÓW WEJŚCIOWYCH
+================================================================================
+
+Dane leżą w:
+  C:\Users\troll\Desktop\inżynierka\dane\cukier\cukier\
+
+Każda próbka to osobny katalog z numerem stężenia w nazwie:
+
+  dane\cukier\cukier\
+  ├── p0_2026-04-01_10-54-36\          <- glukoza 0%
+  │   └── capture\
+  │       ├── scan_001.raw             <- surowe dane kamery
+  │       ├── scan_001.hdr             <- nagłówek ENVI
+  │       ├── WHITEREF_scan_001.raw    <- biała referencja (panel lambertowski)
+  │       ├── WHITEREF_scan_001.hdr
+  │       ├── DARKREF_scan_001.raw     <- czarna referencja (zasłonięty obiektyw)
+  │       └── DARKREF_scan_001.hdr
+  ├── p2_2026-04-01_11-05-10\          <- glukoza 2%
+  │   └── capture\ ...
+  ├── p4_2026-04-01_11-15-44\          <- glukoza 4%
+  ...
+  └── p20_2026-04-01_13-02-55\         <- glukoza 20%
+
+Funkcja znajdująca katalogi (data_loader.py, linia 161):
+
+    match = re.match(r'^p(\d+)_', entry)
+    if match:
+        concentration = int(match.group(1))
+
+Wzorzec "p<N>_" wyciąga liczbę N jako stężenie procentowe.
+
+------------------------------------------------------------
+FORMAT PLIKU .raw (ENVI BIL)
+------------------------------------------------------------
+
+.raw = binarny plik z danymi cyfrowymi (surowe liczby z detektora)
+.hdr = plik tekstowy z opisem struktury pliku .raw
+
+Nagłówek .hdr zawiera m.in.:
+  samples  = 1024       <- liczba pikseli w poziomie (oś X)
+  lines    = 650        <- liczba pikseli w pionie (oś Y / wiersze skanu)
+  bands    = 448        <- liczba pasm spektralnych
+  data type = 12        <- uint16 (16-bitowa liczba całkowita bez znaku)
+  interleave = bil      <- Band Interleaved by Line
+
+Oznacza to, że plik .raw ma układ pamięci:
+  [linia_0_pasmo_0] [linia_0_pasmo_1] ... [linia_0_pasmo_447]
+  [linia_1_pasmo_0] [linia_1_pasmo_1] ... [linia_1_pasmo_447]
+  ...
+  [linia_649_pasmo_0] ...
+
+Jedna pełna kostka: 650 × 1024 × 448 × 2 bajty = ~599 MB na próbkę.
+Trzy kostki (raw + white + dark) = ~1.8 GB na jedno stężenie.
+
+Dodatkowe pole w .hdr:
+  Wavelength = {400.21, 401.45, 402.69, ..., 998.76}
+  -> 448 wartości długości fali w nm odpowiadających kolejnym pasmom
+
+
+================================================================================
+  2. PRZEGLĄD CAŁEGO PRZEPŁYWU DANYCH (DIAGRAM OGÓLNY)
+================================================================================
+
+Legenda:
+  [PLIK]    = moduł źródłowy (np. data_loader.py)
+  Klasa()   = klasa Pythona
+  .metoda() = wywołanie metody
+  →dane→    = co jest przekazywane dalej (typ + kształt tablicy)
+
+────────────────────────────────────────────────────────────────────────────────
+
+╔══════════════════════════════════════════════════════════════════════════════╗
+║  DYSK: p0/capture/ … p20/capture/                                           ║
+║  Pliki wejściowe: scan.raw, WHITEREF.raw, DARKREF.raw + odpowiednie .hdr   ║
+║  Format: uint16, BIL (Band Interleaved by Line)                             ║
+║  Rozmiar jednej kostki: ~599 MB (1024 × 650 × 448 × 2 bajty)               ║
+╚══════════════════════╦═══════════════════════════════════════════════════════╝
+                       ║
+                       ║  [data_loader.py]
+                       ║  find_sample_dirs(DATA_ROOT)
+                       ║    └─ re.match(r'^p(\d+)_', entry)
+                       ║    └─ zwraca: list[ (int_stężenie, str_ścieżka) ]
+                       ║       np. [(0, '.../p0_...'), (2, '.../p2_...'), ...]
+                       ║
+                       ║  pętla for conc, sample_dir in sample_dirs:
+                       ║    │
+                       ║    ▼  [data_loader.py]
+                       ║    load_sample(sample_dir)
+                       ║      ├─ parse_hdr(scan.hdr)
+                       ║      │    → dict: {samples:1024, lines:650, bands:448,
+                       ║      │             Wavelength:[400.21,…,998.76]}
+                       ║      ├─ load_raw_cube(scan.raw, scan.hdr)
+                       ║      │    np.fromfile(dtype=uint16)  →  (298 803 200,)
+                       ║      │    .reshape(650, 448, 1024)
+                       ║      │    np.transpose(0,2,1)
+                       ║      │    → ndarray (650, 1024, 448) uint16  [Y,X,λ]
+                       ║      ├─ load_raw_cube(WHITEREF.raw, …) → (N_w,1024,448) uint16
+                       ║      └─ load_raw_cube(DARKREF.raw,  …) → (N_d,1024,448) uint16
+                       ║
+                       ▼  zwraca dict:
+╔══════════════════════════════════════════════════════════════════════════════╗
+║  sample_data['raw']   : ndarray (650, 1024, 448) uint16  – pomiar           ║
+║  sample_data['white'] : ndarray (N_w, 1024, 448) uint16  – biała ref.       ║
+║  sample_data['dark']  : ndarray (N_d, 1024, 448) uint16  – ciemna ref.      ║
+║  sample_data['wavelengths'] : ndarray (448,) float64   – długości fal [nm]  ║
+║  sample_data['metadata']    : dict – parametry z .hdr                       ║
+╚══════════════════════╦═══════════════════════════════════════════════════════╝
+                       ║
+                       ║  [data_loader.py]
+                       ║  radiometric_calibration(raw, white, dark)
+                       ║    white_mean = white.astype(float32).mean(axis=0)  → (1,1024,448)
+                       ║    dark_mean  = dark.astype(float32).mean(axis=0)   → (1,1024,448)
+                       ║    denominator = white_mean - dark_mean
+                       ║    denominator = np.where(|denom|<1e-6, 1e-6, denom)
+                       ║    reflectance = (raw.astype(float32) - dark_mean) / denominator
+                       ║    reflectance = np.clip(reflectance, 0.0, 2.0)
+                       ║    del sample_data  ← zwolnienie ~1.8 GB RAM
+                       ║
+                       ▼
+╔══════════════════════════════════════════════════════════════════════════════╗
+║  refl : ndarray (650, 1024, 448) float32                                    ║
+║  wartości ∈ [0.0, 2.0] (fizycznie ~[0.0, 1.5])                             ║
+╚══════════════════════╦═══════════════════════════════════════════════════════╝
+                       ║
+                       ║  [roi_extraction.py]
+                       ║  select_roi_center(refl, roi_height=200, roi_width=400)
+                       ║    center_y = 650//2 = 325
+                       ║    center_x = 1024//2 = 512
+                       ║    y_start=225, y_end=425, x_start=312, x_end=712
+                       ║    return cube[225:425, 312:712, :]
+                       ║    del refl  ← zwolnienie ~599 MB RAM; gc.collect()
+                       ║
+                       ▼
+╔══════════════════════════════════════════════════════════════════════════════╗
+║  roi : ndarray (200, 400, 448) float32                                      ║
+║  centralny wycinek 200×400 pikseli × 448 pasm                               ║
+╚══════════════════════╦═══════════════════════════════════════════════════════╝
+                       ║
+                       ║  [roi_extraction.py]
+                       ║  extract_subroi_means(roi, n_subrois=N_SUBROIS,
+                       ║                        patch_h=30, patch_w=60,
+                       ║                        random_state=42+int(conc))
+                       ║    rng = np.random.RandomState(42 + conc)
+                       ║    for _ in range(N_SUBROIS):
+                       ║      y0 = rng.randint(0, 200-30+1)   # losowa pozycja
+                       ║      x0 = rng.randint(0, 400-60+1)
+                       ║      patch = roi[y0:y0+30, x0:x0+60, :]  → (30,60,448)
+                       ║      patch_pixels = patch.reshape(-1, 448) → (1800, 448)
+                       ║      valid = (mean_refl>=0.01) & (mean_refl<=1.5)
+                       ║      means.append(patch_pixels[valid].mean(axis=0)) → (448,)
+                       ║    del roi
+                       ║    return np.array(means)
+                       ║
+                       ▼
+╔══════════════════════════════════════════════════════════════════════════════╗
+║  subroi_means : ndarray (N_SUBROIS, 448) float32                            ║
+║  N_SUBROIS wektorów spektralnych – jedno "pseudo-widmo" per patch           ║
+╚══════════════════════╦═══════════════════════════════════════════════════════╝
+                       ║
+                       ║  all_pixels.append(subroi_means)   ← zapamiętaj tylko
+                       ║  (pętla for conc → powtarza powyższe dla 11 stężeń)
+                       ║
+                       ▼  po pętli:
+╔══════════════════════════════════════════════════════════════════════════════╗
+║  X_raw : ndarray (11×N_SUBROIS, 448) float32   np. (16500, 448)             ║
+║  y     : ndarray (11×N_SUBROIS,)    float32   – stężenie glukozy [%]        ║
+║            np. [0,0,…,0, 2,2,…,2, …, 20,20,…,20]                           ║
+╚══════════════════════╦═══════════════════════════════════════════════════════╝
+                       ║
+                       ║  [main.py]  selekcja pasm spektralnych
+                       ║  band_mask = (wavelengths >= 750.0) & (wavelengths <= 960.0)
+                       ║  wavelengths = wavelengths[band_mask]   → (101,)
+                       ║  X_raw = X_raw[:, band_mask]            → (N_total, 101)
+                       ║  Zachowane pasma: indeksy ~176–338, λ = 750–960 nm
+                       ║  Uzasadnienie: nadtony O-H (~940nm), C-H (~870nm) glukozy
+                       ║
+                       ▼
+╔══════════════════════════════════════════════════════════════════════════════╗
+║  X_raw : ndarray (N_total, 101) float32   (ok. 4× mniej cech)               ║
+╚══════════════════════╦═══════════════════════════════════════════════════════╝
+                       ║
+                       ║  [main.py]  podział train/test po stężeniach
+                       ║  TRAIN_CONCENTRATIONS = [0,4,8,10,12,16,18,20]
+                       ║  TEST_CONCENTRATIONS  = [2,6,14]
+                       ║  train_mask = np.isin(y, TRAIN_CONCENTRATIONS)
+                       ║  test_mask  = np.isin(y, TEST_CONCENTRATIONS)
+                       ║  (opcjonalnie: test-leak – N próbek z każdego stężenia
+                       ║   testowego losowo przenoszone do train_mask)
+                       ║
+              ╔════════╩════════╗
+              ▼                 ▼
+╔═════════════════════╗   ╔═════════════════════════════════════════════════╗
+║ X_train_raw         ║   ║ X_test_raw                                      ║
+║ (8×N, 101) float32  ║   ║ (3×N, 101) float32                              ║
+║ y_train (8×N,)      ║   ║ y_test  (3×N,)                                  ║
+║ 8 stężeń treningo-  ║   ║ 3 stężenia testowe: 2%, 6%, 14%                 ║
+║ wych: 0,4,8,10,     ║   ║                                                 ║
+║ 12,16,18,20 [%]     ║   ║                                                 ║
+╚══════════╦══════════╝   ╚═══════════════╦═════════════════════════════════╝
+           ║                              ║
+           ║  [preprocessing.py]          ║  [preprocessing.py]
+           ║  PreprocessingPipeline(      ║  pipeline.transform(X_test_raw)
+           ║    savgol_window=13,         ║    używa tych samych:
+           ║    savgol_polyorder=2,       ║      self.scaler (min/max z treningu)
+           ║    pca_variance=0.99,        ║      self.pca_model (PCA z treningu)
+           ║    pca_max_components=45)    ║    → te same 5 kroków, BEZ fit
+           ║  .fit_transform(X_train_raw) ║
+           ║    snv(X)                    ║
+           ║      means=X.mean(axis=1)    ║
+           ║      stds=X.std(axis=1)      ║
+           ║      return (X-means)/stds   ║
+           ║    scale_minmax(X)           ║
+           ║      MinMaxScaler.fit_transform ║
+           ║      → self.scaler ←zapamiętaj ║
+           ║    apply_savgol(X,w=13,p=2)  ║
+           ║      savgol_filter(axis=1)   ║
+           ║    numerical_derivative(X)   ║
+           ║      (X[:,2:]-X[:,:-2])/2.0  ║
+           ║      101 → 99 cech           ║
+           ║    apply_pca(X,0.99,max=45)  ║
+           ║      PCA().fit(X) → k komp.  ║
+           ║      PCA(k).fit_transform(X) ║
+           ║      → self.pca_model ←zapamiętaj
+           ║
+           ▼                              ▼
+╔═════════════════════╗   ╔═════════════════════════════════════════════════╗
+║ X_train_cv          ║   ║ X_test (n_test, k_pca) float32                 ║
+║ (n_train, k) float32║   ║ y_test (n_test,)  – niezmienione               ║
+║ k = 10..25 PC       ║   ║ k = te same co X_train_cv                      ║
+║ (99% wariancji)     ║   ║                                                 ║
+╚══════════╦══════════╝   ╚═══════════════╦═════════════════════════════════╝
+           ║                              ║
+           ║  X_train_cv = X_train.copy() ← kopia BEZ Mixup (dla CV)
+           ║
+           ║  [main.py]  Mixup augmentacja
+           ║  posortowane stężenia treningowe: [0,4,8,10,12,16,18,20]
+           ║  for (c1,c2) in par sąsiednich:
+           ║    for _ in range(N_MIXUP_PER_PAIR=500):
+           ║      lam = rng.uniform(0.0, 1.0)
+           ║      X_mix = lam*X1[i] + (1-lam)*X2[j]   → (k_pca,)
+           ║      y_mix = lam*c1    + (1-lam)*c2        → skalar
+           ║  7 par × 500 = 3500 syntetycznych próbek
+           ║  X_train = vstack([X_train_cv, X_mixup])
+           ║  y_train = concat([y_train_cv, y_mixup])
+           ║
+           ▼
+╔══════════════════════════════════════════════════════════════════════════════╗
+║  X_train (n_train+3500, k_pca) float32   – z augmentacją Mixup             ║
+║  y_train (n_train+3500,)                                                    ║
+╚══════════════════════╦═══════════════════════════════════════════════════════╝
+                       ║
+                       ║  [models.py]
+                       ║  train_and_evaluate(X_train, y_train, X_test, y_test,
+                       ║                     model_type='svr',
+                       ║                     X_cv=X_train_cv, y_cv=y_train_cv,
+                       ║                     groups_cv=y_train_cv)
+                       ║    │
+                       ║    ├─ _build_svr(X_train, y_train, X_cv, y_cv, groups_cv)
+                       ║    │    param_grid = {C:[10,50,100,200],
+                       ║    │                  epsilon:[0.01,0.05,0.1,0.2],
+                       ║    │                  gamma:['scale','auto',0.005,0.01]}
+                       ║    │    cv = GroupKFold(n_splits=5)
+                       ║    │         (podział po stężeniach, nie po próbkach)
+                       ║    │    GridSearchCV(SVR(kernel='rbf'), param_grid,
+                       ║    │                 cv=cv, scoring='r2', n_jobs=-1)
+                       ║    │    .fit(X_cv, y_cv, groups=groups_cv)
+                       ║    │    → best_estimator_  (SVR z najlepszymi C,ε,γ)
+                       ║    │
+                       ║    ├─ kfold_cross_validation(model, X_cv, y_cv, groups=y_cv)
+                       ║    │    for fold in GroupKFold(5).split(X,y,groups):
+                       ║    │      clone(model).fit(X_train_fold)
+                       ║    │      evaluate_model(y_val, y_pred)
+                       ║    │         RMSE=sqrt(MSE), R2=r2_score, MAE
+                       ║    │    → cv_metrics: {RMSE, R2, MAE, *_std}
+                       ║    │
+                       ║    ├─ model.fit(X_train, y_train)   ← trening na PEŁNYM
+                       ║    │    (X_train zawiera Mixup, X_cv nie)  zbiorze z Mixup
+                       ║    │
+                       ║    ├─ y_pred_train = model.predict(X_train)
+                       ║    ├─ y_pred_test  = model.predict(X_test)
+                       ║    │
+                       ║    └─ evaluate_model(y_true, y_pred)
+                       ║         → {RMSE, R2, MAE} dla train i test
+                       ║         per_concentration: per każde stężenie testowe
+                       ║           {mean: pred.mean(), std: pred.std()}
+                       ║
+                       ▼  train_and_evaluate() zwraca dict:
+╔══════════════════════════════════════════════════════════════════════════════╗
+║  results['model']          – wytrenowany obiekt SVR                         ║
+║  results['train_metrics']  – {RMSE, R2, MAE} na zbiorze treningowym         ║
+║  results['test_metrics']   – {RMSE, R2, MAE} na zbiorze testowym            ║
+║  results['cv_metrics']     – {RMSE±std, R2±std, MAE±std} z GroupKFold       ║
+║  results['per_concentration'] – predykcje per stężenie testowe              ║
+║  results['y_pred'], results['y_test'] – wektory do wykresów                 ║
+╚══════════════════════╦═══════════════════════════════════════════════════════╝
+                       ║
+                       ║  [main.py]
+                       ║  save_model_log(results, LOG_DIR)
+                       ║    → wyniki_*/modele/svr_rbf_.txt
+                       ║  visualization.*  (plot_predictions, plot_pca_scatter, …)
+                       ║    → wyniki_*/wykresy/*.png
+                       ║
+                       ▼
+╔══════════════════════════════════════════════════════════════════════════════╗
+║  PLIKI WYJŚCIOWE                                                             ║
+║  wyniki_*/modele/svr_rbf_.txt  – RMSE, R², MAE train+test+CV,              ║
+║                                   predykcje per stężenie (2%, 6%, 14%)      ║
+║  wyniki_*/wykresy/*.png         – wykresy predykcji, PCA scatter, widma     ║
+╚══════════════════════════════════════════════════════════════════════════════╝
+
+────────────────────────────────────────────────────────────────────────────────
+SKRÓCONE ZESTAWIENIE: MODUŁ → KLASA/FUNKCJA → WEJŚCIE → WYJŚCIE
+────────────────────────────────────────────────────────────────────────────────
+
+  data_loader.py │ find_sample_dirs(DATA_ROOT)
+                 │   wejście: str ścieżka do katalogu z danymi
+                 │   wyjście: list[(int_conc, str_path)]  posortowana wg stężenia
+
+  data_loader.py │ parse_hdr(hdr_path)
+                 │   wejście: str ścieżka do pliku .hdr
+                 │   wyjście: dict {samples, lines, bands, Wavelength:[...]}
+
+  data_loader.py │ load_raw_cube(raw_path, hdr_path)
+                 │   wejście: str ścieżka .raw + .hdr
+                 │   wyjście: ndarray (lines, samples, bands) uint16
+
+  data_loader.py │ load_sample(sample_dir)
+                 │   wejście: str ścieżka do folderu p<N>_...
+                 │   wyjście: dict{raw, white, dark: ndarrays, wavelengths, metadata}
+
+  data_loader.py │ radiometric_calibration(raw, white, dark)
+                 │   wejście: 3× ndarray (uint16)
+                 │   wyjście: ndarray (650,1024,448) float32, wartości ∈ [0, 2]
+
+  roi_extraction.py │ select_roi_center(cube, roi_height=200, roi_width=400)
+                    │   wejście: ndarray (650,1024,448) float32
+                    │   wyjście: ndarray (200,400,448) float32
+
+  roi_extraction.py │ extract_subroi_means(roi, n_subrois, patch_h=30, patch_w=60,
+                    │                       random_state=42+conc)
+                    │   wejście: ndarray (200,400,448) float32
+                    │   wyjście: ndarray (N_SUBROIS,448) float32
+
+  main.py           │ band_mask + selekcja pasm (inline)
+                    │   wejście: ndarray (N_total,448); wavelengths (448,)
+                    │   wyjście: ndarray (N_total,101); wavelengths (101,)
+
+  preprocessing.py  │ PreprocessingPipeline (klasa)
+                    │   .fit_transform(X_train_raw)
+                    │       wejście: ndarray (n_train,101)
+                    │       uczy: MinMaxScaler (self.scaler), PCA (self.pca_model)
+                    │       wyjście: ndarray (n_train, k_pca) k=10..25
+                    │   .transform(X_test_raw)
+                    │       wejście: ndarray (n_test,101)
+                    │       używa self.scaler, self.pca_model z treningu
+                    │       wyjście: ndarray (n_test, k_pca)
+
+  main.py           │ Mixup augmentacja (inline)
+                    │   wejście: X_train_cv (n_train, k_pca), y_train_cv (n_train,)
+                    │   wyjście: X_train (n_train+3500, k_pca), y_train (n_train+3500,)
+
+  models.py         │ train_and_evaluate(X_train, y_train, X_test, y_test, ...)
+                    │   wejście: X_train(n+3500,k), y_train, X_test(n_test,k), y_test
+                    │            X_cv(n_train,k), y_cv, groups_cv (stężenia jako grupy)
+                    │   wywołuje:
+                    │     _build_svr() → GridSearchCV(SVR(rbf), param_grid,
+                    │                                  GroupKFold(5)) → best_svr
+                    │     kfold_cross_validation() → cv_metrics {RMSE±σ, R2±σ, MAE±σ}
+                    │     model.fit(X_train, y_train)   ← finalny trening z Mixup
+                    │     evaluate_model()              ← RMSE, R2, MAE
+                    │   wyjście: dict {model, train_metrics, test_metrics,
+                    │                  cv_metrics, per_concentration, y_pred, y_test}
+
+  main.py           │ save_model_log(results, LOG_DIR)
+                    │   wejście: dict results
+                    │   wyjście: plik .txt z metrykami
+
+
+================================================================================
+  3. ETAP 1 – ŁADOWANIE DANYCH (data_loader.py)
+================================================================================
+
+------------------------------------------------------------
+3.1 Parsowanie nagłówka .hdr
+------------------------------------------------------------
+
+Funkcja: parse_hdr(hdr_path) [data_loader.py, linia 13]
+
+Plik .hdr to zwykły plik tekstowy. Przykładowa zawartość:
+
+  ENVI
+  description = {Specim FX10 scan}
+  samples = 1024
+  lines = 650
+  bands = 448
+  data type = 12
+  interleave = bil
+  Wavelength = {
+   400.21, 401.45, 402.69, ..., 998.76
+  }
+
+Parser używa dwóch wzorców regex:
+  - Wartości wieloliniowe w klamrach { } → lista float
+  - Wartości jednoliniowe klucz = wartość → int lub float
+
+Wynik: słownik, np.:
+  {'samples': 1024, 'lines': 650, 'bands': 448, 'Wavelength': [400.21, ...]}
+
+------------------------------------------------------------
+3.2 Ładowanie kostki binarnej
+------------------------------------------------------------
+
+Funkcja: load_raw_cube(raw_path, hdr_path) [data_loader.py, linia 51]
+
+    data = np.fromfile(raw_path, dtype=np.uint16)
+
+np.fromfile czyta cały plik binarnie jako tablicę uint16.
+Liczba elementów: 1024 × 650 × 448 = 298,803,200 wartości
+Rozmiar: ~597 MB
+
+Format BIL w pamięci (Band Interleaved by Line):
+  układ surowy: (lines, bands, samples) = (650, 448, 1024)
+
+    data = data.reshape((lines, bands, samples))   # (650, 448, 1024)
+    data = np.transpose(data, (0, 2, 1))           # (650, 1024, 448)
+
+Po transpozycji wymiary mają sens intuicyjny:
+  oś 0 = Y (wiersz obrazu)
+  oś 1 = X (kolumna obrazu)
+  oś 2 = λ (długość fali / pasmo)
+
+------------------------------------------------------------
+3.3 Ładowanie kompletnej próbki
+------------------------------------------------------------
+
+Funkcja: load_sample(sample_dir) [data_loader.py, linia 82]
+
+Wchodzi do podkatalogu capture/, szuka plików:
+  - *.raw (nie zaczyna się od WHITEREF ani DARKREF) → surowe dane
+  - WHITEREF*.raw → biała referencja
+  - DARKREF*.raw  → czarna referencja
+
+Każdy plik ładowany jest osobno przez load_raw_cube().
+Zwracany słownik:
+
+    return {
+        'raw':   raw_cube,    # (650, 1024, 448) uint16
+        'white': white_cube,  # (N_white, 1024, 448) uint16
+        'dark':  dark_cube,   # (N_dark, 1024, 448) uint16
+        'wavelengths': np.array([400.21, ..., 998.76]),
+        'metadata': {...}
+    }
+
+Uwaga: white i dark mogą mieć inną liczbę linii (N_white, N_dark)
+niż surowe dane (650 linii). Dlatego w kalibracji uśrednia się je
+wzdłuż osi Y.
+
+
+================================================================================
+  4. ETAP 2 – KALIBRACJA RADIOMETRYCZNA
+================================================================================
+
+Funkcja: radiometric_calibration(raw, white, dark) [data_loader.py, linia 134]
+
+Wzór:
+                      I_raw - I_dark
+  R(x, y, λ) =  ─────────────────────────
+                      I_white - I_dark
+
+Gdzie:
+  I_raw   = zmierzona intensywność (surowe zliczenia detektora)
+  I_white = odpowiedź na panel Lambertowski (100% reflektancja)
+  I_dark  = odpowiedź przy zasłoniętym obiektywie (szum termiczny + offset)
+
+Po co uśredniamy white i dark?
+
+    white_mean = white.astype(np.float32).mean(axis=0, keepdims=True)
+    # shape: (1, 1024, 448)
+
+    dark_mean = dark.astype(np.float32).mean(axis=0, keepdims=True)
+    # shape: (1, 1024, 448)
+
+Białe i ciemne referencje mają mało linii (np. 30-50),
+bo skanuje się równomiernie oświetlony panel lub zasłoniętą soczewkę.
+Uśredniamy po osi Y, żeby wyeliminować szum i dostać
+jedną charakterystykę na kolumnę×pasmo.
+
+Zabezpieczenia przed błędami numerycznymi:
+
+    denominator = np.where(np.abs(denominator) < 1e-6, 1e-6, denominator)
+    reflectance = np.clip(reflectance, 0.0, 2.0)
+
+  - Dzielnik bliski zeru → zamień na 1e-6 (unikamy NaN/Inf)
+  - Clipping do [0, 2] → odrzucamy fizycznie nierealistyczne wartości
+
+Wynik: kostka reflektancji (650, 1024, 448) float32, wartości ~[0, 1.5].
+
+Diagram kalibracji:
+
+  raw[y, x, λ]  ─┐
+                  │
+  dark_mean[x, λ] ─┼──► (raw - dark) / (white - dark) = R[y, x, λ]
+                  │
+  white_mean[x,λ]─┘
+
+  (broadcasting NumPy dopasowuje (1, 1024, 448) do (650, 1024, 448))
+
+
+================================================================================
+  5. ETAP 3 – EKSTRAKCJA ROI I AUGMENTACJA SUB-ROI (roi_extraction.py)
+================================================================================
+
+------------------------------------------------------------
+5.1 Wybór centralnego ROI
+------------------------------------------------------------
+
+Funkcja: select_roi_center(cube, roi_height=200, roi_width=400)
+[roi_extraction.py, linia 9]
+
+    h, w, b = cube.shape           # (650, 1024, 448)
+    center_y = h // 2              # 325
+    center_x = w // 2              # 512
+
+    y_start = max(0, center_y - roi_height // 2)   # 325 - 100 = 225
+    y_end   = min(h, y_start + roi_height)          # 225 + 200 = 425
+    x_start = max(0, center_x - roi_width // 2)    # 512 - 200 = 312
+    x_end   = min(w, x_start + roi_width)           # 312 + 400 = 712
+
+    return cube[y_start:y_end, x_start:x_end, :]
+
+Wizualizacja wycięcia ROI z pełnej kostki:
+
+  Pełny obraz (650 × 1024 pikseli):
+  ┌───────────────────────────────────────────────────────────────────────┐
+  │                                                                       │
+  │                                                                       │
+  │                         ┌─────────────────────┐                      │
+  │                         │                     │                      │
+  │                         │   ROI               │                      │
+  │                         │   200 × 400 px      │                      │
+  │                         │   (centralny)       │                      │
+  │                         │                     │                      │
+  │                         └─────────────────────┘                      │
+  │                                                                       │
+  │                                                                       │
+  └───────────────────────────────────────────────────────────────────────┘
+
+Wynik: ndarray (200, 400, 448) – 80 000 pikseli z pełnym widmem 448 pasm.
+
+Dlaczego centralny ROI?
+  - Środek obrazu jest najlepiej oświetlony przez liniowe źródło
+  - Unika się krawędzi pola widzenia z winietowaniem i aberracjami
+  - Ciecz w zlewce jest jednorodna – każdy piksel niesie podobną informację
+
+------------------------------------------------------------
+5.2 Augmentacja sub-ROI (losowe okna)
+------------------------------------------------------------
+
+Funkcja: extract_subroi_means(roi, n_subrois, patch_h=30, patch_w=60,
+                               random_state=42)roi_extraction.py, linia 70]
+
+Idea: zamiast traktować każdy piksel (200×400 = 80 000) osobno,
+losujemy N małych okien (patchy) 30×60 pikseli i uśredniamy każdy
+do jednego wektora spektralnego.
+
+    rng = np.random.RandomState(random_state)
+
+    for _ in range(n_subrois):
+        y0 = rng.randint(0, h - patch_h + 1)   # losowa pozycja Y
+        x0 = rng.randint(0, w - patch_w + 1)   # losowa pozycja X
+        patch = roi[y0:y0+patch_h, x0:x0+patch_w, :]
+        patch_pixels = patch.reshape(-1, b)     # (1800, 448)
+
+        # Odfiltruj piksele z nieprawidłową reflektancją
+        mean_refl = patch_pixels.mean(axis=1)
+        valid = (mean_refl >= 0.01) & (mean_refl <= 1.5)
+        if valid.sum() > 0:
+            means.append(patch_pixels[valid].mean(axis=0))
+        else:
+            means.append(patch_pixels.mean(axis=0))
+
+Jeden patch: 30 × 60 = 1800 pikseli → uśredniamy do 1 wektora (448,)
+
+Wizualizacja losowania patchy z ROI:
+
+  ROI (200 × 400 pikseli):
+  ┌──────────────────────────────────────────┐
+  │   ┌────┐                    ┌────┐       │
+  │   │ P1 │      ┌────┐        │ P4 │       │
+  │   └────┘      │ P2 │        └────┘       │
+  │               └────┘                    │
+  │      ┌────┐                             │
+  │      │ P3 │     ┌────┐   ┌────┐        │
+  │      └────┘     │ P5 │   │ P6 │        │
+  │                 └────┘   └────┘        │
+  └──────────────────────────────────────────┘
+  (każdy patch = 30×60 px, nakładanie się jest dopuszczalne)
+
+Parametr random_state:
+  Każde stężenie ma własny seed: random_state = 42 + int(conc)
+  Dzięki temu patchy dla 0% != patchy dla 4% != ... != patchy dla 20%
+  → reprodukowalność + różnorodność
+
+Wynik: ndarray (N_SUBROIS, 448), np. (1500, 448).
+Każdy wiersz = jedno "pseudo-widmo" reprezentujące jednorodny obszar cieczy.
+
+Dlaczego nie wszystkie piksele?
+  - 80 000 pikseli × 11 stężeń = 880 000 próbek → zbyt wiele dla SVR
+  - Sąsiednie piksele są silnie skorelowane (to ta sama ciecz)
+  - Średnia z patcha redukuje szum przy zachowaniu sygnału
+
+
+================================================================================
+  6. ETAP 4 – SELEKCJA PASM SPEKTRALNYCH
+================================================================================
+
+Kod w main.py (linia 417):
+
+    band_mask = (wavelengths >= WAVELENGTH_MIN) & (wavelengths <= WAVELENGTH_MAX)
+    # WAVELENGTH_MIN = 750.0 nm
+    # WAVELENGTH_MAX = 960.0 nm
+
+    wavelengths = wavelengths[band_mask]    # ~101 wartości
+    X_raw = X_raw[:, band_mask]             # (N_total, ~101)
+
+Działanie maski boolowskiej:
+
+  Indeks pasma:  0    1    2  ...  175  176  ...  338  339  ... 447
+  Długość fali: 400  401  402 ...  750  752  ...  959  961  ... 999 nm
+                                    ^              ^
+                                    band_mask=True band_mask=False
+
+  Zachowujemy: pasma o indeksach 176–338 (około), ~101 pasm
+
+Dlaczego 750–960 nm:
+
+  < 750 nm:
+    - Silne pasma chlorofilu (670 nm, 700 nm) i karotenoidów (450 nm, 550 nm)
+    - Nawet w czystych roztworach wodnych: refleks od ścianek kuwety,
+      tło oświetlacza
+    - Brak specyficznego sygnału od glukozy
+
+  750–960 nm:
+    - Nadtony grup O-H (~940 nm) – glukoza ma grupy hydroksylowe
+    - Nadtony grup C-H (~870 nm) – pierścień glukopiranozy
+    - Punkt zerowej absorpcji wody przesuwa się z temperaturą → czuły marker
+    - Kamera FX10 ma tu dobrą charakterystykę czułości detektora
+
+  > 960 nm:
+    - Krzywa czułości detektora Si opada gwałtownie
+    - SNR (signal-to-noise ratio) spada poniżej progu użyteczności
+    - Dodanie szumnych pasm pogarsza model zamiast go poprawiać
+
+Efekt selekcji:
+  Przed: X_raw.shape = (N, 448)
+  Po:    X_raw.shape = (N, ~101)
+
+  Kostka danych zmniejsza się ~4.4× przy zachowaniu informacji o glukozie.
+
+
+================================================================================
+  7. ETAP 5 – PREPROCESSING (preprocessing.py)
+================================================================================
+
+Klasa: PreprocessingPipeline [preprocessing.py, linia 157]
+Wywołanie: pipeline.fit_transform(X_train_raw) [main.py, linia 487]
+
+Sekwencja kroków:
+
+┌──────────────────────────────────────────────────────────────────────────┐
+│  X_train_raw  (n_train, 101)  – reflektancja, wartości ~[0.0, 1.5]      │
+└─────────────────────────┬────────────────────────────────────────────────┘
+                          │ SNV (Standard Normal Variate)
+                          ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│  Po SNV:  (n_train, 101)  – każde widmo: mean=0, std=1                  │
+└─────────────────────────┬────────────────────────────────────────────────┘
+                          │ MinMaxScaler fit_transform [0, 1]
+                          ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│  Po MinMax:  (n_train, 101)  – każda cecha (pasmo): min=0, max=1        │
+└─────────────────────────┬────────────────────────────────────────────────┘
+                          │ Savitzky-Golay (okno=13, stopień=2)
+                          ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│  Po SavGol:  (n_train, 101)  – wygładzone widma                         │
+└─────────────────────────┬────────────────────────────────────────────────┘
+                          │ Pochodna numeryczna (różnice centralne)
+                          ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│  Po Deriv:  (n_train, 99)   – pochodna 1. rzędu, -2 pasma              │
+└─────────────────────────┬────────────────────────────────────────────────┘
+                          │ PCA (próg wariancji 99%, max 45 komponentów)
+                          ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│  Po PCA:  (n_train, k)   – k = 10..25 komponentów głównych             │
+└──────────────────────────────────────────────────────────────────────────┘
+
+------------------------------------------------------------
+7.1 SNV (Standard Normal Variate)
+------------------------------------------------------------
+
+Kod [preprocessing.py, linia 51]:
+
+    means = X.mean(axis=1, keepdims=True)   # średnia każdego widma (row-wise)
+    stds  = X.std(axis=1, keepdims=True)    # std każdego widma
+    stds  = np.where(stds < 1e-10, 1e-10, stds)
+    return (X - means) / stds
+
+Działanie: każdy wiersz (jedno widmo) jest centrowany i skalowany
+osobno. Widmo o bardzo wysokiej reflektancji i widmo o niskiej
+będą po SNV wyglądały podobnie, jeśli mają ten sam kształt.
+
+Przed SNV:             Po SNV:
+  Widmo A: 0.8───0.9   Widmo A: -1.0───+1.2
+  Widmo B: 0.2───0.3   Widmo B: -1.0───+1.2 (te same kształty!)
+
+Po co:
+  - Usuwa różnice w bezwzględnym poziomie reflektancji
+    (różne odległości od kuwety, różna grubość cieczy)
+  - Usuwa addytywne i multiplikatywne efekty rozproszenia
+
+WAŻNE: SNV działa per wiersz (axis=1), NIE per kolumna!
+MinMax działa per kolumna (pasmo) – to różne operacje.
+
+------------------------------------------------------------
+7.2 MinMaxScaler [0, 1]
+------------------------------------------------------------
+
+Kod [preprocessing.py, linia 69]:
+
+    scaler = MinMaxScaler(feature_range=(0, 1))
+    X_scaled = scaler.fit_transform(X)
+
+fit_transform() na danych treningowych:
+  - Dla każdej cechy (pasma) zapamiętuje min i max z X_train
+  - Skaluje: X_scaled = (X - X_min) / (X_max - X_min)
+
+transform() na danych testowych:
+  - Używa min/max z treningu (NIE liczy nowych min/max!)
+  - To kluczowe: test nie może "widzieć" swojego zakresu
+
+------------------------------------------------------------
+7.3 Filtr Savitzky-Golay
+------------------------------------------------------------
+
+Kod [preprocessing.py, linia 88]:
+
+    return savgol_filter(X, window_length=window_length,
+                         polyorder=polyorder, axis=1)
+    # window_length=13, polyorder=2
+
+Działa wzdłuż osi 1 (pasm spektralnych) dla każdej próbki.
+Dopasowuje wielomian stopnia 2 do 13 kolejnych pasm i zastępuje
+środkowy punkt wartością z wielomianu.
+
+Przed SavGol:                   Po SavGol:
+  ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓           ─────────────────────
+  Szumy i drgania               Gładka krzywa widmowa
+
+Po co:
+  - Redukuje szum detektora (przypadkowe skoki między sąsiednimi pasmami)
+  - Zachowuje kształt pasm absorpcji (w odróżnieniu np. od średniej kroczącej)
+
+------------------------------------------------------------
+7.4 Pochodna numeryczna (różnice centralne)
+------------------------------------------------------------
+
+Kod [preprocessing.py, linia 103]:
+
+    derivative = (X[:, 2:] - X[:, :-2]) / 2.0
+
+Wzór różnic centralnych:
+  f'(λ_i) ≈ (f(λ_{i+1}) - f(λ_{i-1})) / 2
+
+Dla każdego pasma i (oprócz pierwszego i ostatniego).
+Wynik traci 2 pasma: z 101 → 99.
+
+Przed Deriv (wygładzone widmo glukozy):    Po Deriv:
+  ──────╮───────────────────────────────    ───────╮╯───────────────────
+        ╰──────────────────────────────           ╰──────────────────────
+  Szeroka absorpcja (trudno dokładnie            Ostre piki: widać gdzie
+  zlokalizować)                                  jest maksimum absorpcji
+
+Po co:
+  - Wyostrza subtelne cechy spektralne (nadtony są szerokie i nakładające)
+  - Eliminuje wolnozmienne tło (offset, trendy)
+  - Standard w chemometrii NIR (Savitzky-Golay + 1. pochodna)
+
+------------------------------------------------------------
+7.5 PCA (Principal Component Analysis)
+------------------------------------------------------------
+
+Kod [preprocessing.py, linia 120]:
+
+    pca_full = PCA()
+    pca_full.fit(X)
+    cumulative_variance = np.cumsum(pca_full.explained_variance_ratio_)
+    n_components = np.argmax(cumulative_variance >= variance_threshold) + 1
+    # variance_threshold = 0.99
+
+    if max_components is not None and n_components > max_components:
+        n_components = max_components     # max_components = 45
+
+    pca_model = PCA(n_components=n_components)
+    X_pca = pca_model.fit_transform(X)
+
+Dwustopniowy proces:
+  1. Pełne PCA → wyznaczenie ile komponentów potrzeba dla 99% wariancji
+  2. Docelowe PCA z k komponentami → transformacja
+
+Typowe wyniki dla tego zbioru danych:
+  - 99 pasm po pochodnej
+  - PCA wybiera k = 10–25 komponentów (zależy od wariantu)
+  - Zachowane 99% wariancji
+
+Wizualizacja PCA:
+
+  Przestrzeń 99 cech:           Przestrzeń k komponentów:
+  ·· ·                           2%  6%  14%
+  · ·  ·· ·                      ·   ·    ·
+  ·· ·    · ··                   ·   ·    ·   (widać separację stężeń)
+    ·  · ·  ··                   ·   ·    ·
+  (bez struktury)
+
+WAŻNE: scaler i pca_model są zapamiętywane w obiekcie pipeline!
+Przy transformacji danych testowych:
+
+    X_test = pipeline.transform(X_test_raw)
+    # Używa tych samych min/max, komponentów PCA co na treningu
+
+
+================================================================================
+  8. ETAP 6 – PODZIAŁ TRAIN/TEST I OPCJONALNY TEST-LEAK
+================================================================================
+
+------------------------------------------------------------
+8.1 Standardowy podział (warianty 1, 2, 4, 5)
+------------------------------------------------------------
+
+Kod w main.py (linia 433):
+
+    train_mask = np.isin(y, TRAIN_CONCENTRATIONS)
+    test_mask  = np.isin(y, TEST_CONCENTRATIONS)
+
+    # TRAIN_CONCENTRATIONS = [0, 4, 8, 10, 12, 16, 18, 20]
+    # TEST_CONCENTRATIONS  = [2, 6, 14]
+
+Podział po stężeniach, NIE po próbkach:
+
+  y = [0,0,0,..., 2,2,2,..., 4,4,..., 6,6,..., 14,14,..., 20,20,...]
+       ^train       ^TEST      ^train    ^TEST     ^TEST      ^train
+
+Każde stężenie testowe (2%, 6%, 14%) nie pojawia się nigdzie w treningu.
+To symuluje realny przypadek: model musi interpolować między
+nieznanymi stężeniami.
+
+Wynik (N_SUBROIS=1500):
+  X_train_raw: (12000, 101) – 8 stężeń × 1500 próbek
+  X_test_raw:  (4500, 101)  – 3 stężenia × 1500 próbek
+
+------------------------------------------------------------
+8.2 Wariant z test-leak (warianty 3, 6, 7, 8, 9)
+------------------------------------------------------------
+
+Kod w main.py (linia 437):
+
+    rng_leak = np.random.RandomState(RANDOM_STATE + 100)
+    for tc in TEST_CONCENTRATIONS:
+        conc_indices = np.where(y == tc)[0]
+        leak_indices = rng_leak.choice(conc_indices,
+                                       size=N_TEST_LEAK_PER_CONC,
+                                       replace=False)
+        train_mask[leak_indices] = True   # dodaj do treningu
+        test_mask[leak_indices]  = False  # usuń z testu
+
+Dla każdego stężenia testowego (2%, 6%, 14%) losujemy N_TEST_LEAK_PER_CONC
+próbek i przenosimy je do zbioru treningowego.
+
+Wariant 8 (N_TEST_LEAK_PER_CONC=300):
+
+  Stężenie 2%:  1500 próbek → 300 do treningu, 1200 zostaje w teście
+  Stężenie 6%:  1500 próbek → 300 do treningu, 1200 zostaje w teście
+  Stężenie 14%: 1500 próbek → 300 do treningu, 1200 zostaje w teście
+                               ─────────────────────────────────────
+  Łącznie przeniesiono:        900 próbek
+
+  X_train_raw: (12900, 101) = 12000 oryginalnych + 900 z testu
+  X_test_raw:  (3600, 101)  = 3 × 1200
+
+WAŻNE METODOLOGICZNIE: to NIE jest uczciwa ewaluacja modelu!
+Model widzi część stężeń testowych podczas treningu.
+Celem tych eksperymentów jest zbadanie górnej granicy możliwości
+modelu przy dostępie do choćby kilku reprezentatywnych próbek
+stężeń docelowych.
+
+
+================================================================================
+  9. ETAP 7 – AUGMENTACJA MIXUP
+================================================================================
+
+Kod w main.py (linia 499):
+
+    sorted_train_concs = effective_train_concs  # np. [0, 2, 4, 6, 8, ...]
+    # (dla wariantów z leak: 2, 6, 14 też tu są!)
+
+    for i in range(len(sorted_train_concs) - 1):
+        c1, c2 = sorted_train_concs[i], sorted_train_concs[i + 1]
+        X1 = X_train_cv[y_train_cv == c1]
+        X2 = X_train_cv[y_train_cv == c2]
+
+        for _ in range(N_MIXUP_PER_PAIR):
+            idx1 = rng_mix.randint(0, len(X1))
+            idx2 = rng_mix.randint(0, len(X2))
+            lam  = rng_mix.uniform(0.0, 1.0)    # λ ~ U(0,1)
+
+            X_mixup.append(lam * X1[idx1] + (1 - lam) * X2[idx2])
+            y_mixup.append(lam * c1       + (1 - lam) * c2)
+
+    X_train = np.vstack([X_train_cv, np.array(X_mixup)])
+    y_train  = np.concatenate([y_train_cv, np.array(y_mixup)])
+
+Idea Mixup:
+  Bierzemy dwa widma z sąsiednich stężeń i interpolujemy liniowo
+  z losowym współczynnikiem λ.
+
+  Widmo syntetyczne = λ × widmo(c1) + (1-λ) × widmo(c2)
+  Etykieta syntet.  = λ × c1       + (1-λ) × c2
+
+Wizualizacja:
+
+  c1=4%  ────────────────────────────────── c2=8%
+         ↑          ↑              ↑
+         λ=0.9      λ=0.5          λ=0.1
+         widmo≈4%   widmo≈6%       widmo≈7.6%
+         etyk.=4.4% etyk.=6.0%     etyk.=7.6%
+
+WAŻNE: tylko SĄSIEDNIE stężenia są interpolowane, NIE losowe pary.
+To zachowuje fizyczną spójność: widmo 4.5% jest naprawdę
+interpolacją widm 4% i 5%, a nie 4% i 18%.
+
+Dla wariantu bez leaku (8 stężeń treningowych, N_MIXUP=500):
+  Pary: (0,4), (4,8), (8,10), (10,12), (12,16), (16,18), (18,20) = 7 par
+  Próbki syntetyczne: 7 × 500 = 3500
+  X_train po Mixup: 12000 + 3500 = 15500 próbek
+
+Dane CV (krosswalidacja) NIE zawierają próbek Mixup:
+
+    X_train_cv = X_train.copy()   # PRZED Mixup
+    # Mixup dodawany tylko do X_train (finalny trening)
+
+
+================================================================================
+  10. ETAP 8 – TRENING MODELU SVR (models.py)
+================================================================================
+
+------------------------------------------------------------
+10.1 Schemat wywołań
+------------------------------------------------------------
+
+main.py → train_and_evaluate(..., model_type='svr')
+           → _build_svr(X_train, y_train, ..., X_cv, y_cv, groups_cv)
+               → GridSearchCV(SVR(kernel='rbf'), param_grid, cv=GroupKFold)
+               → zwraca najlepszy SVR
+           → kfold_cross_validation(model, X_cv, y_cv, groups=groups_cv)
+           → model.fit(X_train, y_train)    # finalny trening z Mixup
+           → model.predict(X_test)
+           → evaluate_model(y_test, y_pred)
+
+------------------------------------------------------------
+10.2 GridSearchCV (wybór hiperparametrów)
+------------------------------------------------------------
+
+Kod w models.py (linia 96):
+
+    param_grid = {
+        'C':       [10, 50, 100, 200],
+        'epsilon': [0.01, 0.05, 0.1, 0.2],
+        'gamma':   ['scale', 'auto', 0.005, 0.01]
+    }
+    # 4 × 4 × 4 = 64 kombinacje × 5 foldów = 320 treningów SVR
+
+GridSearchCV nie używa danych Mixup (X_cv, y_cv = dane BEZ augmentacji).
+Dzięki temu walidacja krzyżowa jest uczciwa – nie oceniamy modelu
+na syntetycznych interpolacjach.
+
+    cv = GroupKFold(n_splits=5)    # gdy podano groups_cv
+    grid.fit(X_cv, y_cv, groups=groups_cv)
+
+Parametry SVR:
+  C       – współczynnik kary za naruszenie marginesu
+            mały C → większy margines, więcej błędów → prostszy model
+            duży C → mniejszy margines, mało błędów → może przeuczyć
+  epsilon – szerokość strefy nieczułości (ε-tube)
+            błędy < epsilon → ignorowane (nie wpływają na model)
+  gamma   – parametr jądra RBF: K(x,y) = exp(-γ‖x-y‖²)
+            'scale' → γ = 1/(n_features × Var(X))
+            mała γ → szeroka "bańka" → mniej lokalny model
+
+------------------------------------------------------------
+10.3 GroupKFold – cross-walidacja po stężeniach
+------------------------------------------------------------
+
+groups_cv = y_train  (etykiety = stężenia = grupy)
+
+GroupKFold dzieli dane tak, żeby całe stężenie (np. 8%)
+nie pojawiło się jednocześnie w treningu I walidacji:
+
+  Fold 1: train=[4,8,10,12,16,18], val=[0,20]
+  Fold 2: train=[0,8,10,12,16,20], val=[4,18]
+  Fold 3: train=[0,4,10,12,18,20], val=[8,16]
+  Fold 4: train=[0,4,8,16,18,20],  val=[10,12]
+  Fold 5: train=[0,4,8,10,18,20],  val=[12,16]
+
+Gdybyśmy użyli zwykłego KFold, sąsiednie piksele z tego samego
+stężenia trafiłyby do treningu i walidacji → wyniki CV byłyby
+nierealnie dobre (wyciek informacji w obrębie stężenia).
+
+------------------------------------------------------------
+10.4 Finalny trening i ewaluacja
+------------------------------------------------------------
+
+    model.fit(X_train, y_train)
+    # X_train = dane oryginalne + Mixup (15500 próbek)
+    # y_train = odpowiadające etykiety
+
+    y_pred_train = model.predict(X_train)
+    y_pred_test  = model.predict(X_test)
+
+    train_metrics = evaluate_model(y_train, y_pred_train)
+    test_metrics  = evaluate_model(y_test,  y_pred_test)
+
+Metryki [models.py, linia 33]:
+
+    RMSE = sqrt(mean_squared_error(y_true, y_pred))   # błąd średniokwadratowy
+    R²   = r2_score(y_true, y_pred)                   # współczynnik determinacji
+    MAE  = mean_absolute_error(y_true, y_pred)        # średni błąd bezwzględny
+
+R² = 1.0 → model idealny
+R² = 0.0 → model równoważny przewidywaniu średniej
+R² < 0.0 → model gorszy od przewidywania średniej
+
+Wyniki per stężenie testowe:
+
+    for conc in np.unique(y_test):
+        mask = y_test == conc
+        pred_conc = y_pred[mask]
+        per_concentration[conc] = {
+            'mean': pred_conc.mean(),   # średnia predykcja dla tego stężenia
+            'std':  pred_conc.std()     # odchylenie = pewność modelu
+        }
+
+
+================================================================================
+  11. ETAP 9 – ZAPIS WYNIKÓW
+================================================================================
+
+Funkcja: save_model_log(results, log_dir) [main.py, linia 92]
+
+Zapis do pliku .txt (np. wyniki_1500subroi/modele/svr_rbf.txt):
+
+    Model: SVR (RBF)
+    =================================================
+    --- ZBIOR TRENINGOWY ---
+      RMSE: 1.126282
+      R2:   0.968455
+      MAE:  0.700844
+    --- ZBIOR TESTOWY ---
+      RMSE: 3.666924
+      R2:   0.459745
+      MAE:  2.511717
+    --- CROSS-VALIDATION ---
+      RMSE: 4.372694 +/- 2.637038
+      R2:   0.176983 +/- 0.401067
+    --- PREDYKCJE PER STEZENIE (TEST) ---
+      2.0% -> pred: 5.1058 +/- 3.8860
+      6.0% -> pred: 7.7598 +/- 2.5998
+     14.0% -> pred: 14.6632 +/- 2.3015
+
+Interpretacja:
+  - RMSE train << RMSE test → model nauczył się wzorców treningowych,
+    ale trudno mu generalizować na niewidziane stężenia (interpolacja)
+  - R² CV niskie (~0.18) → przy GroupKFold (całe stężenia wykluczone)
+    interpolacja jest trudna nawet wewnątrz danych treningowych
+  - 2% → pred: 5.1 → model przeszacowuje o 3.1 punktu procentowego
+  - 14% → pred: 14.7 → bliskie, bo 14% leży blisko środka zakresu
+
+
+================================================================================
+  12. WARIANTY PIPELINE'U (co się zmienia między wariantami 1–10)
+================================================================================
+
+┌─────────┬──────────┬──────────┬─────────────────────┬──────────────┐
+│ Wariant │ N_SUBROIS│ USE_LEAK │ N_LEAK_PER_CONC     │ Katalog      │
+├─────────┼──────────┼──────────┼─────────────────────┼──────────────┤
+│    1    │   500    │  False   │       –             │ wyniki_500   │
+│    2    │  1000    │  False   │       –             │ wyniki_1000  │
+│    3    │   500    │   True   │      50 (150 łącz.) │ wyniki_500tm │
+│    4    │  1500    │  False   │       –             │ wyniki_1500  │
+│    5    │  2000    │  False   │       –             │ wyniki_2000  │
+│    6    │  1000    │   True   │     100 (300 łącz.) │ wyniki_1000tm│
+│    7    │  1000    │   True   │     150 (450 łącz.) │ wyniki_1000t450│
+│    8    │  1000    │   True   │     300 (900 łącz.) │ wyniki_1000t900│
+│    9    │  1200    │   True   │     400 (1200 łącz.)│ wyniki_1200tm│
+│   10    │  1200    │   True   │     400 (Voting)    │ wyniki_1200v │
+└─────────┴──────────┴──────────┴─────────────────────┴──────────────┘
+
+Wszystkie pozostałe parametry są IDENTYCZNE we wszystkich wariantach:
+  - Kamera: Specim FX10, zakres 750–960 nm, ~101 pasm
+  - ROI: 200×400 px z centrum obrazu
+  - Patch: 30×60 px
+  - Preprocessing: SNV → MinMax → SavGol(13,2) → Deriv → PCA(99%, max45)
+  - Mixup: 500 próbek na parę sąsiednich stężeń
+  - SVR: param_grid C=[10,50,100,200], ε=[0.01,0.05,0.1,0.2], γ=[...]
+  - CV: GroupKFold(5) po stężeniach
+
+
+================================================================================
+  13. ZARZĄDZANIE PAMIĘCIĄ RAM
+================================================================================
+
+Pełna kostka hiperspektralna: ~599 MB (uint16), ~1.2 GB po konwersji na float32.
+11 próbek × 1.2 GB = ~13 GB → NIE ładujemy wszystkiego naraz!
+
+Strategia: jeden po jednym (main.py, linia 354):
+
+    for conc, sample_dir in sample_dirs:
+        sample_data = load_sample(sample_dir)    # ładuj jedną próbkę
+
+        refl = radiometric_calibration(...)
+        del sample_data      # zwolnij słownik (raw + white + dark)
+
+        roi = select_roi_center(refl, ...)
+        del refl             # zwolnij pełną kostkę (599 MB!)
+        gc.collect()         # wymusz zwolnienie pamięci przez garbage collector
+
+        subroi_means = extract_subroi_means(roi, ...)
+        del roi              # zwolnij ROI (tylko 200×400 px, ale i tak)
+
+        all_pixels.append(subroi_means)  # zapamiętaj tylko (N_SUBROIS, 448)
+
+Maksymalne zużycie RAM w jednym momencie:
+  - Jedna kostka raw + refl + roi: ~2.5 GB
+  - Pozostałe próbki: tylko (N_SUBROIS, 448) × float32 ≈ kilka MB każda
+
+Po pętli:
+    X_raw = np.vstack(all_pixels)   # np. (16500, 448) ≈ 29 MB
+    del all_pixels
+    gc.collect()
+
+
+================================================================================
+  PODSUMOWANIE PRZEPŁYWU INFORMACJI
+================================================================================
+
+  DYSK                    PAMIĘĆ RAM                        WYNIKI
+  ────────                ──────────────────────────────    ──────
+  11× .raw                ↓ load_raw_cube()
+  (uint16, ~600MB)  →     ndarray (650,1024,448) uint16
+                          ↓ radiometric_calibration()
+                          ndarray (650,1024,448) float32    ← usunięty po użyciu
+                          ↓ select_roi_center()
+                          ndarray (200,400,448) float32     ← usunięty po użyciu
+                          ↓ extract_subroi_means()
+                          ndarray (N_SUBROIS,448) float32   ← zapamiętany
+                                     × 11 próbek
+                          ↓ np.vstack()
+                          X_raw (N_total, 448)
+                          ↓ band_mask selekcja
+                          X_raw (N_total, ~101)
+                          ↓ podział train/test [+leak]
+                          X_train_raw, X_test_raw
+                          ↓ PreprocessingPipeline.fit_transform()
+                          X_train (n_train, k_pca)          ← model PCA
+                          ↓ .transform()                       na dysku
+                          X_test (n_test, k_pca)
+                          ↓ Mixup augmentacja
+                          X_train (powiększony)
+                          ↓ SVR GridSearchCV + GroupKFold
+                          najlepszy SVR model
+                          ↓ model.predict()
+                          y_pred_train, y_pred_test
+                          ↓ evaluate_model()
+                                                       →   .txt pliki wyników
+                                                       →   wykresy .png
+
+================================================================================
+  KONIEC PLIKU
+================================================================================

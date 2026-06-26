@@ -1,0 +1,564 @@
+================================================================================
+        PRZYGOTOWANIE DO OBRONY PRACY DYPLOMOWEJ
+        Analiza stezenia glukozy metoda obrazowania hiperspektralnego (HSI)
+        i sztucznej inteligencji (AI)
+================================================================================
+
+Ten dokument tlumaczy CALA prace "od zera": skad pomysl, jak dziala kazdy etap,
+dlaczego podjeto konkretne decyzje i GDZIE w kodzie to sie znajduje (plik, klasa,
+funkcja, dane wejsciowe i wyjsciowe). Jest napisany prostym jezykiem, ale tak,
+zebys potrafil odpowiedziec na szczegolowe pytania komisji.
+
+Praca bazuje na artykule:
+  Wawerski et al., "Machine Learning Method and Hyperspectral Imaging for Precise
+  Determination of Glucose and Silicon Levels", Sensors 2024, 24, 1306.
+
+
+================================================================================
+CZESC 0. JEDNO ZDANIE, KTORYM MOZESZ ZACZAC OBRONE
+================================================================================
+
+"Zbudowalem pipeline, ktory na podstawie zdjec hiperspektralnych roztworow
+glukozy o roznym stezeniu uczy model sztucznej inteligencji przewidywac
+stezenie glukozy w roztworze, ktorego model wczesniej nie widzial."
+
+Czyli: wejscie = obraz hiperspektralny roztworu, wyjscie = liczba (stezenie %).
+
+
+================================================================================
+CZESC 1. PODSTAWY FIZYCZNE - CO MIERZYMY I DLACZEGO TO DZIALA
+================================================================================
+
+1.1. PROBLEM
+-------------
+Chcemy zmierzyc stezenie glukozy w roztworze BEZ chemii (bez odczynnikow, bez
+pobierania probki) - tylko za pomoca swiatla. To jest metoda "bezkontaktowa"
+i nieniszczaca. Docelowo taka idea prowadzi do nieinwazyjnego pomiaru glukozy
+(np. u diabetykow), ale w pracy badamy ja na kontrolowanych roztworach cukru.
+
+1.2. DLACZEGO SWIATLO NIESIE INFORMACJE O GLUKOZIE
+---------------------------------------------------
+Kazda substancja chemiczna pochlania swiatlo na charakterystycznych dlugosciach
+fali. Wiazania chemiczne w czasteczce glukozy (g1ownie wiazania C-H, O-H)
+pochlaniaja swiatlo w zakresie bliskiej podczerwieni (NIR). Im wiecej glukozy
+w roztworze, tym inaczej roztwor odbija/pochlania swiatlo na pewnych dlugosciach
+fali. Ta roznica jest BARDZO SUBTELNA - niewidoczna dla oka i dla zwyklego
+aparatu - dlatego potrzebujemy kamery hiperspektralnej oraz AI, ktore wychwyci
+te drobne wzorce.
+
+1.3. CO TO JEST OBRAZOWANIE HIPERSPEKTRALNE (HSI)
+--------------------------------------------------
+Zwykly aparat (RGB) rejestruje 3 kanaly koloru: czerwony, zielony, niebieski.
+Kamera hiperspektralna rejestruje SETKI waskich kanalow - w naszym przypadku
+448 kanalow (pasm) w zakresie 400-1000 nm (czyli swiatlo widzialne + poczatek
+bliskiej podczerwieni, tzw. VNIR).
+
+Efektem jest tzw. KOSTKA HIPERSPEKTRALNA (data cube) - trojwymiarowa tablica:
+  - 2 wymiary to przestrzen (zwykly obraz: wysokosc x szerokosc),
+  - 3 wymiar to widmo (dla KAZDEGO piksela mamy pelne widmo - 448 liczb).
+
+W tej pracy jedna kostka ma wymiar (650, 1024, 448):
+  - 650  = wysokosc obrazu w pikselach (os Y, linie skanu),
+  - 1024 = szerokosc obrazu w pikselach (os X),
+  - 448  = liczba pasm spektralnych (dla kazdego piksela 448 wartosci).
+
+Czyli kazdy z 650*1024 = ~665 000 pikseli ma swoje wlasne widmo zlozone z 448
+liczb. To ogromna ilosc danych (~569 MB na jedna kostke w pliku surowym).
+
+Sensor uzyty w pracy: Specim FX10 (kamera typu "pushbroom" - skanuje scene
+linia po linii, jak skaner).
+
+1.4. SPRZET I DANE
+-------------------
+- Sensor: Specim FX10, zakres 400-999 nm, 448 pasm.
+- Probki: roztwory glukozy o 11 stezeniach: 0%, 2%, 4%, ... 20% (co 2%).
+- Kazda probka to jeden folder "p<N>_..." gdzie N = stezenie w procentach.
+  Np. folder "p14_2026-04-01_..." to roztwor 14% glukozy.
+
+
+================================================================================
+CZESC 2. ARCHITEKTURA PROJEKTU - JAKIE PLIKI ZA CO ODPOWIADAJA
+================================================================================
+
+Kod jest podzielony na moduly (zasada: jeden plik = jedna odpowiedzialnosc).
+Glowny skrypt main.py "spina" je w jeden ciag (pipeline).
+
+  main.py            -> ORKIESTRATOR. Uruchamia caly proces krok po kroku.
+  data_loader.py     -> wczytanie surowych plikow z dysku + kalibracja.
+  roi_extraction.py  -> wybor obszaru zainteresowania (ROI) + augmentacja danych.
+  preprocessing.py   -> przygotowanie widm (normalizacja, wygladzanie, PCA).
+  models.py          -> trening i ocena modeli AI (glowny: SVR).
+  cnn_model.py       -> model sieci neuronowej 1D-CNN (PyTorch).
+  visualization.py   -> wszystkie wykresy wynikowe.
+
+Przeplyw danych w skrocie (i jak zmienia sie KSZTALT tablicy):
+  11 kostek (650,1024,448)
+    -> [data_loader] kalibracja -> reflektancja (650,1024,448)
+    -> [roi_extraction] ROI (200,400,448) -> sub-ROI usrednione (N, 448)
+    -> [main] sklejenie wszystkich stezen -> X_raw (suma_N, 448)
+    -> [main] selekcja pasm 750-960 nm -> (suma_N, ~101)
+    -> [main] podzial train/test po stezeniach
+    -> [preprocessing] SNV->MinMax->SavGol->pochodna->PCA -> (n, ~k komponentow)
+    -> [main] Mixup (augmentacja) -> wiekszy zbior treningowy
+    -> [models] SVR -> predykcja stezenia
+    -> [visualization] wykresy + pliki .txt z metrykami
+
+
+================================================================================
+CZESC 3. ETAP 1 - WCZYTANIE DANYCH I KALIBRACJA (plik: data_loader.py)
+================================================================================
+
+3.1. FORMAT PLIKOW (ENVI RAW)
+------------------------------
+Kamera zapisuje dane w formacie ENVI: para plikow .raw + .hdr.
+  - .raw = czysty ciag bajtow (same liczby, bez opisu),
+  - .hdr = plik TEKSTOWY opisujacy, jak te bajty zinterpretowac
+           (ile linii, ile pasm, ile probek, jaki typ liczb, jakie dlugosci fal).
+
+Bez pliku .hdr plik .raw to "worek liczb" - nie wiadomo gdzie konczy sie jedno
+pasmo a zaczyna drugie.
+
+  FUNKCJA: parse_hdr(hdr_path) w data_loader.py
+    Wejscie:  sciezka do pliku .hdr
+    Wyjscie:  slownik (dict) z parametrami, m.in. samples=1024, lines=650,
+              bands=448, interleave='bil', Wavelength=[400.2, 401.4, ...]
+    Jak dziala: czyta plik tekstowy i wyrazeniami regularnymi (regex)
+                wyciaga pary "klucz = wartosc". Osobno obsluguje liste dlugosci
+                fal w nawiasach klamrowych { ... }.
+
+  FUNKCJA: load_raw_cube(raw_path, hdr_path) w data_loader.py
+    Wejscie:  sciezki do .raw i .hdr
+    Wyjscie:  tablica numpy (lines, samples, bands) = (650, 1024, 448)
+    Jak dziala:
+      1. czyta z .hdr wymiary,
+      2. wczytuje caly plik .raw jako ciag liczb uint16 (np.fromfile),
+      3. sprawdza, czy liczba wczytanych liczb = lines*samples*bands
+         (jak nie - plik uszkodzony),
+      4. uklada ciag w ksztalt (lines, bands, samples) - bo format BIL
+         (Band Interleaved by Line) zapisuje dla kazdej linii kolejno pasma,
+      5. zamienia osie na intuicyjny uklad [Y, X, pasmo] przez transpose,
+         dzieki czemu cube[y, x, :] = cale widmo jednego piksela.
+
+WAZNE pojecie: "data type = 12" w standardzie ENVI oznacza uint16
+(liczba calkowita bez znaku, 16-bitowa, czyli zakres 0-65535).
+
+3.2. DLACZEGO POTRZEBNA JEST KALIBRACJA (najwazniejsze do obrony!)
+------------------------------------------------------------------
+Kamera NIE zapisuje od razu reflektancji (procentu odbitego swiatla).
+Zapisuje surowa liczbe fotonow, ktore trafily w detektor - tzw. "digital
+number" (DN). Ta liczba zalezy od:
+  - jasnosci lampy (mocniejsza lampa = wyzsze wartosci, choc obiekt ten sam),
+  - czasu naswietlania,
+  - szumu i offsetu elektronicznego detektora.
+
+Gdybysmy karmili model surowymi DN, model uczylby sie jasnosci lampy zamiast
+chemii roztworu. Dlatego robimy KALIBRACJE RADIOMETRYCZNA, ktora zamienia
+surowe DN na fizyczna REFLEKTANCJE (ulamek odbitego swiatla, niezalezny od
+jasnosci oswietlacza).
+
+Potrzebne sa do tego dwie referencje (kazda probka ma swoje wlasne!):
+  - WHITEREF (biel) - panel o znanej, prawie 100% reflektancji. Mowi nam,
+                      ile wynosi "maksymalny sygnal" przy tej lampie.
+  - DARKREF  (czern) - pomiar przy zaslonietym obiektywie. Mowi nam, ile
+                      wynosi "zero" (sam szum/offset detektora, bez swiatla).
+
+  FUNKCJA: radiometric_calibration(raw, white, dark) w data_loader.py
+    Wejscie:  3 kostki (raw = pomiar, white = biel, dark = czern)
+    Wyjscie:  kostka reflektancji (650,1024,448), typ float32, wartosci ~[0,1]
+    WZOR (znaj go na pamiec!):
+
+        R = (I_raw - I_dark) / (I_white - I_dark)
+
+    Interpretacja:
+      - (I_raw - I_dark)   = sygnal od probki PO odjeciu tla detektora,
+      - (I_white - I_dark) = maksymalny mozliwy sygnal (dynamika detektora),
+      - iloraz             = jaki UlAMEK maksymalnego swiatla odbila probka.
+    Dzieki temu wynik nie zalezy od jasnosci lampy - tylko od samego roztworu.
+
+    Szczegoly implementacji:
+      - white i dark maja mniej linii (to skany jednorodnego panelu), wiec
+        usredniamy je wzdluz osi Y (mean(axis=0)) -> jeden profil (1,1024,448),
+        ktory NumPy "rozciaga" (broadcasting) na pelna kostke,
+      - zabezpieczenie przed dzieleniem przez zero (gdy white=dark),
+      - clip wynikow do [0, 2] - odrzuca artefakty (odbicia lustrzane, szum).
+
+  FUNKCJA: find_sample_dirs(data_root) w data_loader.py
+    Wejscie:  sciezka do folderu z danymi
+    Wyjscie:  posortowana lista par (stezenie, sciezka_folderu)
+    Jak dziala: regex "p(\d+)_" wyciaga stezenie z nazwy folderu.
+
+  FUNKCJA: load_sample(sample_dir) w data_loader.py
+    Wejscie:  sciezka do folderu jednej probki
+    Wyjscie:  slownik {'raw', 'white', 'dark', 'wavelengths', 'metadata'}
+    Jak dziala: w podfolderze 'capture' rozpoznaje 3 pliki po nazwie
+                (WHITEREF..., DARKREF... i pomiar wlasciwy) i wczytuje kazdy.
+
+  UWAGA - funkcja load_all_samples() istnieje, ale NIE jest uzywana w glownym
+  pipeline. Ladowalaby wszystkie 11 kostek naraz (~12 GB RAM) i wysadzilaby
+  pamiec. main.py przetwarza probki POJEDYNCZO (patrz Czesc 9 - decyzje).
+
+
+================================================================================
+CZESC 4. ETAP 2 - WYBOR ROI I AUGMENTACJA (plik: roi_extraction.py)
+================================================================================
+
+4.1. PO CO ROI (Region of Interest)
+------------------------------------
+Po kalibracji mamy ~665 000 pikseli na probke. Nie wszystkie sa uzyteczne:
+krawedzie kuwety, cienie, refleksy, winietowanie na brzegach kadru. Srodek
+obrazu jest najlepiej i najrowniej oswietlony, a ciecz jest jednorodna -
+dlatego bierzemy tylko centralny prostokat.
+
+  FUNKCJA: select_roi_center(cube, roi_height=200, roi_width=400)
+    Wejscie:  kostka (650,1024,448)
+    Wyjscie:  wycinek (200,400,448) ze srodka obrazu
+    Jak dziala: liczy srodek (h//2, w//2) i wycina prostokat 200x400 pikseli,
+                ze wszystkimi 448 pasmami.
+
+4.2. AUGMENTACJA METODA SUB-ROI (kluczowy pomysl pracy!)
+---------------------------------------------------------
+PROBLEM: mamy tylko 11 fizycznych probek (11 stezen). To stanowczo za malo,
+zeby nauczyc model AI. Z drugiej strony ~80 000 pojedynczych pikseli z ROI to
+za duzo (sa silnie skorelowane i SVR by sie zatkal).
+
+ROZWIAZANIE: zamiast traktowac kazdy piksel jako probke, LOSUJEMY wiele malych
+okienek (patchy) o rozmiarze 30x60 pikseli i KAZDE USREDNIAMY do jednego widma.
+Z jednej probki robimy np. 500 lub 1000 "sztucznych" probek (sub-ROI).
+
+  FUNKCJA: extract_subroi_means(roi, n_subrois, patch_h=30, patch_w=60,
+                                random_state) w roi_extraction.py
+    Wejscie:  ROI (200,400,448), liczba okienek n_subrois
+    Wyjscie:  tablica (n_subrois, 448) - kazdy wiersz to jedno usrednione widmo
+    Jak dziala:
+      - losuje pozycje okienka 30x60,
+      - usuwa z okienka zle piksele (reflektancja <0.01 cien, >1.5 refleks),
+      - usrednia pozostale piksele -> jedno widmo (448 liczb),
+      - powtarza n_subrois razy.
+
+  Zalety tego podejscia (warto powiedziec komisji):
+    1. USREDNIANIE redukuje szum detektora w obrebie okienka,
+    2. KONTROLUJEMY dokladna liczbe probek per stezenie (n_subrois),
+    3. LOSOWE pozycje daja roznorodnosc (lekka augmentacja danych).
+
+  Powtarzalnosc: w main.py ziarno losowania = 42 + stezenie. Dzieki temu kazde
+  stezenie losuje INNE okienka (roznorodnosc), ale przy ponownym uruchomieniu
+  programu wyniki sa IDENTYCZNE (reprodukowalnosc - wazne w nauce).
+
+UWAGA: w pliku sa tez funkcje extract_pixels, filter_pixels, build_dataset -
+to STARSZE podejscie "kazdy piksel = probka". Glowny pipeline ich nie uzywa,
+zostaly do porownan.
+
+
+================================================================================
+CZESC 5. ETAP 3 - SELEKCJA PASM (w main.py)
+================================================================================
+
+Z 448 pasm zostawiamy tylko zakres 750-960 nm (ok. 101 pasm).
+Decyzja w main.py: stale WAVELENGTH_MIN=750.0 i WAVELENGTH_MAX=960.0.
+
+DLACZEGO:
+  - ponizej 750 nm dominuja inne efekty (np. zabarwienie) malo zwiazane
+    z glukoza,
+  - powyzej 960 nm krawedz detektora jest bardzo szumna,
+  - okolice 900-970 nm zawieraja nadton absorpcji wiazan O-H/C-H (woda+glukoza).
+
+  Realizacja: maska logiczna band_mask = (wavelengths>=750)&(wavelengths<=960),
+  ktora wycina kolumny tablicy:  X_raw (N,448) -> X_raw (N,~101).
+
+
+================================================================================
+CZESC 6. ETAP 4 - PREPROCESSING WIDM (plik: preprocessing.py)
+================================================================================
+
+Surowe widma sa zaszumione i znieksztalcone przez rozproszenie swiatla (rozna
+jasnosc, kat padania, grubosc warstwy cieczy). Trzeba je "ustandaryzowac", zeby
+model widzial KSZTALT widma, a nie przypadkowa jasnosc. Kolejnosc krokow:
+
+  SNV -> MinMax -> Savitzky-Golay -> pochodna -> PCA
+
+Klasa, ktora to spina: PreprocessingPipeline w preprocessing.py.
+Ma dwie metody (bardzo wazna zasada!):
+  - fit_transform(X_train) -> UCZY parametry (scaler, PCA) na danych TRENINGOWYCH
+  - transform(X_test)      -> STOSUJE te same parametry na danych testowych
+To zabezpiecza przed "data leakage" (wyciekiem) - zbior testowy NIGDY nie
+wplywa na parametry przeksztalcen. To pierwsze, o co pyta komisja przy ML.
+
+6.1. SNV (Standard Normal Variate) - funkcja snv(X)
+----------------------------------------------------
+Dziala WIERSZAMI (kazde widmo osobno): od kazdej wartosci odejmuje srednia
+widma i dzieli przez odchylenie standardowe widma -> widmo ma srednia 0 i
+odchylenie 1. Efekt: dwa widma o tym samym KSZTALCIE, ale roznej jasnosci
+bazowej, staja sie niemal identyczne. Usuwa efekty rozproszenia swiatla.
+
+6.2. MinMax - funkcja scale_minmax(X)
+--------------------------------------
+Dziala KOLUMNAMI (per pasmo): kazde pasmo skaluje do zakresu [0,1].
+Na treningu UCZY min/max (MinMaxScaler.fit_transform), na tescie tylko stosuje
+(transform) - znowu ochrona przed wyciekiem.
+
+6.3. Filtr Savitzky-Golay - funkcja apply_savgol(X, window=13, polyorder=2)
+---------------------------------------------------------------------------
+Wygladza szum, ale ZACHOWUJE ksztalt pikow (w przeciwienstwie do zwyklej
+sredniej kroczacej, ktora by je rozmyla). Dziala tak: dopasowuje wielomian
+2. stopnia do okna 13 sasiednich pasm i zastepuje punkt srodkowy wartoscia
+z wielomianu. Dziala wzdluz osi pasm (axis=1).
+
+6.4. Pochodna 1. rzedu - funkcja numerical_derivative(X)
+---------------------------------------------------------
+Metoda roznic centralnych: f'(x) ~ (f(x+1) - f(x-1)) / 2. Eksponuje ZMIANY
+w widmie (zbocza pikow), usuwa wolnozmienne tlo i staly offset. Skraca widmo
+o 2 pasma (brak wartosci na samych krancach).
+
+6.5. PCA (Principal Component Analysis) - funkcja apply_pca(...)
+----------------------------------------------------------------
+Sasiednie pasma sa bardzo podobne (skorelowane) - to redundancja. PCA znajduje
+nowe osie (skladowe glowne) bedace kombinacjami pasm, uporzadkowane wedlug
+ilosci wyjasnianej informacji (wariancji). Zamiast ~101 pasm opisujemy widmo
+kilkunastoma-kilkudziesiecioma liczbami.
+  - prog: PCA_VARIANCE = 0.99 (zachowaj skladowe dajace lacznie >=99% wariancji)
+  - twardy limit: PCA_MAX_COMPONENTS = 45 (zeby nie przeuczyc modelu).
+  - na tescie uzywa tych samych skladowych co z treningu (pca_model.transform).
+
+ALTERNATYWNE pipeline'y w tym samym pliku (eksperymenty porownawcze):
+  - SelectKBestPipeline - zamiast PCA wybiera k NAJLEPSZYCH oryginalnych pasm
+    (zaleta: wiadomo KTORE dlugosci fali; w pracy wypadlo gorzej niz PCA).
+  - SNVOnlyPipeline - tylko SNV (+MinMax), do bardzo waskich zakresow (np. Water
+    Peak 900-970 nm), gdzie pochodna i PCA usunelyby caly sygnal.
+  - reflectance_to_absorbance(X) - zamiana R na absorbancje A=log10(1/R),
+    bo wg prawa Lamberta-Beera absorbancja rosnie LINIOWO ze stezeniem.
+
+
+================================================================================
+CZESC 7. PODZIAL DANYCH I MIXUP - SERCE METODYKI (w main.py)
+================================================================================
+
+7.1. PODZIAL TRAIN/TEST PO STEZENIACH = ZADANIE INTERPOLACJI
+-------------------------------------------------------------
+To NAJWAZNIEJSZA decyzja metodologiczna - musisz ja umiec obronic.
+
+Nie dzielimy danych losowo. Dzielimy je PO STEZENIACH:
+  - TRENING: stezenia [0, 4, 8, 10, 12, 16, 18, 20] %
+  - TEST:    stezenia [2, 6, 14] %  (model ich NIGDY nie widzi w treningu)
+
+Realizacja w main.py:
+  train_mask = np.isin(y, TRAIN_CONCENTRATIONS)
+  test_mask  = np.isin(y, TEST_CONCENTRATIONS)
+
+DLACZEGO tak, a nie losowo?
+  Gdybysmy dzielili losowo, to czesc okienek z roztworu np. 6% bylaby w treningu,
+  a czesc w tescie. Model "widzialby" 6% podczas nauki i test bylby oszustwem
+  (zawyzony wynik). Dzielac PO STEZENIACH zmuszamy model do prawdziwej
+  INTERPOLACJI: nauczyl sie 4% i 8%, a ma trafic w 6%, ktorego nie widzial.
+  To realistyczny test uzytecznosci metody.
+
+7.2. MIXUP - AUGMENTACJA UCZACA INTERPOLACJI
+---------------------------------------------
+Skoro model ma interpolowac stezenia posrednie, pomozmy mu tworzac SZTUCZNE
+probki o posrednich stezeniach. Mixup bierze dwa widma z SASIEDNICH stezen
+treningowych i miesza je liniowo:
+
+  X_nowe = lam * X1 + (1-lam) * X2
+  y_nowe = lam * c1 + (1-lam) * c2      gdzie lam losowe z [0,1]
+
+Np. mieszajac widmo 4% i 8% z lam=0.5 dostajemy sztuczne widmo "6%". Pary
+robimy tylko z SASIEDNICH stezen (4-8, nie 4-18), zeby interpolacja byla
+fizycznie sensowna. Parametr: N_MIXUP_PER_PAIR = 500 sztucznych probek na pare.
+
+7.3. UCZCIWA OCENA - DANE CV BEZ MIXUP
+---------------------------------------
+Bardzo wazny szczegol (komisja moze drazyc): walidacja krzyzowa (CV) i strojenie
+hiperparametrow odbywaja sie na danych BEZ Mixup (X_train_cv, y_train_cv), a
+finalny model trenujemy na danych Z Mixup. Dlaczego? CV ma oceniac model na
+PRAWDZIWYCH danych, nie na sztucznych interpolacjach (inaczej wynik bylby
+zafalszowany). W main.py zachowujemy kopie X_train_cv PRZED dodaniem Mixup.
+
+7.4. WARIANT "TEST-LEAK" (swiadomy eksperyment, NIE oszustwo)
+-------------------------------------------------------------
+W main.py jest opcja USE_TEST_LEAK. W niektorych wariantach swiadomie
+przenosimy kilka okienek ze stezen testowych do treningu, zeby zbadac GORNA
+GRANICE modelu (ile bylby w stanie osiagnac, gdyby zobaczyl pare przykladow
+stezenia docelowego). To eksperyment badawczy, jawnie oznaczony - NIE jest to
+uczciwa miara generalizacji i tak to opisujemy w README kazdego wariantu.
+
+
+================================================================================
+CZESC 8. ETAP 5 - MODELE AI (pliki: models.py, cnn_model.py)
+================================================================================
+
+8.1. MODEL GLOWNY: SVR (Support Vector Regression, jadro RBF)
+-------------------------------------------------------------
+  FUNKCJA: _build_svr(...) w models.py
+  Idea: SVR szuka funkcji, ktora "miesci sie w tubie" o szerokosci epsilon
+  wokol danych i karze tylko odchylki WIEKSZE niz epsilon (tzw. strata
+  epsilon-niewrazliwa). Jadro RBF pozwala modelowi byc NIELINIOWYM (uchwycic
+  zakrzywione zaleznosci widmo->stezenie).
+
+  Hiperparametry strojone przez GridSearchCV (siatka 4x4x4 = 64 kombinacje):
+    - C       = kara za odchylki (male C = silniejsza regularyzacja, gladziej),
+    - epsilon = szerokosc "tuby" nieczulosci,
+    - gamma   = zasieg jadra RBF.
+  Strojenie ocenia kazda kombinacje metryka R2 w walidacji krzyzowej.
+
+  DLACZEGO SVR jest glowny? Bo w artykule zrodlowym i w naszych testach najlepiej
+  radzi sobie z malym, zaszumionym i slabym sygnalem glukozy oraz dobrze
+  INTERPOLUJE (w przeciwienstwie do modeli drzewiastych, ktore zle ekstrapoluja).
+
+8.2. POZOSTALE MODELE (porownawcze, w models.py)
+-------------------------------------------------
+  - _build_mlp     -> MLP, siec gesta (perceptron wielowarstwowy). Przy malej
+                      liczbie unikalnych stezen latwo sie przeucza.
+  - _build_pls     -> PLS, klasyka chemometrii NIR. W slabym sygnale VNIR wypada
+                      slabo (potwierdzone w pracy).
+  - _build_ridge   -> regresja liniowa z regularyzacja L2 (model bazowy).
+  - _build_rf      -> Random Forest (las drzew). Drzewa ZLE ekstrapoluja -
+                      przewiduja tylko wartosci widziane w treningu.
+  - _build_gb      -> Gradient Boosting (sekwencyjne drzewa). Ta sama wada.
+  - _build_cnn     -> 1D-CNN (patrz 8.4).
+  - _build_voting_svr_cnn -> hybryda: srednia predykcji SVR i CNN.
+  - _build_stacking-> 4 modele bazowe + Ridge jako meta-model laczacy je.
+
+8.3. JAK PRZEBIEGA TRENING I OCENA - funkcja train_and_evaluate(...)
+--------------------------------------------------------------------
+  To centralna funkcja models.py. Kolejnosc:
+    1. zbuduj i dostroj model (GridSearchCV na danych CV bez Mixup, GroupKFold),
+    2. walidacja krzyzowa (kfold_cross_validation) - uczciwa ocena,
+    3. finalny trening na pelnym X_train (z Mixup),
+    4. ocena na zbiorze treningowym (kontrola przeuczenia),
+    5. ocena na zbiorze TESTOWYM (wlasciwa generalizacja),
+    6. predykcje pogrupowane per stezenie (czy model zawyza/zaniza dane stezenie).
+  Wyjscie: slownik z modelem, metrykami train/test/CV i predykcjami.
+
+  WAZNE pojecie: GroupKFold (funkcja _make_cv). Przy walidacji caly jeden
+  poziom stezenia (grupa) trafia w CALOSCI do jednego foldu. Dzieki temu w
+  walidacji tez testujemy interpolacje, a nie "podgladanie" tego samego stezenia.
+
+  METRYKI (funkcja evaluate_model):
+    - RMSE = pierwiastek bledu sredniokwadratowego [% glukozy]; karze duze bledy,
+    - R2   = wspolczynnik determinacji (1=idealnie, 0=jak srednia, <0=gorzej),
+    - MAE  = sredni blad bezwzgledny [% glukozy]; odporny na pojedyncze odchylki.
+
+8.4. 1D-CNN (plik cnn_model.py)
+--------------------------------
+  Widmo to sygnal 1D (intensywnosc w funkcji pasma). Siec konwolucyjna 1D uczy
+  sie LOKALNYCH wzorcow (ksztaltow fragmentow widma) za pomoca przesuwanych
+  filtrow - jak CNN 2D wykrywa krawedzie w obrazach, tu wykrywa zbocza/piki pasm.
+
+  KLASA: SpectralCNN(nn.Module) - sama siec:
+    wejscie (batch,1,n_cech)
+    -> Conv1d -> BatchNorm -> ReLU -> MaxPool(2)   (blok 1)
+    -> Conv1d -> BatchNorm -> ReLU -> MaxPool(2)   (blok 2)
+    -> splaszczenie -> Linear(64) -> ReLU -> Dropout
+    -> Linear(1) = jedna liczba (stezenie)
+
+  KLASA: CNN1DRegressor(BaseEstimator, RegressorMixin) - "opakowanie" sieci
+    PyTorch w interfejs scikit-learn (fit/predict/get_params/set_params).
+    Dzieki temu CNN dziala w tych samych funkcjach co SVR (GridSearchCV,
+    VotingRegressor, cross_validation). Ma early stopping (zatrzymanie gdy
+    walidacja przestaje sie poprawiac) i przywraca wagi z najlepszej epoki.
+
+
+================================================================================
+CZESC 9. KLUCZOWE DECYZJE PROJEKTOWE - SKAD SIE WZIELY (PYTANIA OBRONY)
+================================================================================
+
+D1. "Dlaczego sub-ROI zamiast pojedynczych pikseli?"
+    Bo pikseli jest ~80 000/probke (za duzo dla SVR, silnie skorelowane), a
+    probek fizycznych tylko 11 (za malo). Sub-ROI to zloty srodek: kontrolowana
+    liczba probek + usrednianie redukuje szum. (roi_extraction.py:
+    extract_subroi_means)
+
+D2. "Dlaczego podzial po stezeniach, a nie losowy?"
+    Bo cel to INTERPOLACJA niewidzianych stezen. Podzial losowy daje wyciek
+    danych i zafalszowany, zawyzony wynik. (main.py: train_mask/test_mask)
+
+D3. "Po co Mixup?"
+    Uczy model plynnej zaleznosci widmo->stezenie miedzy znanymi punktami,
+    poprawiajac interpolacje stezen posrednich. (main.py, sekcja Mixup)
+
+D4. "Dlaczego CV bez Mixup, a finalny trening z Mixup?"
+    Bo CV ma oceniac na prawdziwych danych. Ocena na sztucznych interpolacjach
+    bylaby zafalszowana. (main.py: X_train_cv; models.py: argumenty X_cv/y_cv)
+
+D5. "Dlaczego SVR jest glowny?"
+    Maly, zaszumiony, slaby i nieliniowy sygnal glukozy + potrzeba interpolacji.
+    SVR-RBF radzi sobie z tym najlepiej; modele drzewiaste zle ekstrapoluja,
+    PLS/Ridge sa za slabe na nieliniowosc. (models.py: _build_svr)
+
+D6. "Dlaczego przetwarzacie probki po jednej?"
+    Jedna kostka float32 to ~1.2 GB; 11 naraz = ~12 GB RAM (przepelnienie).
+    main.py laduje -> kalibruje -> wycina ROI -> ZWALNIA kostke (del + gc),
+    trzymajac tylko lekkie macierze (N,448). (main.py, petla po probkach)
+
+D7. "Dlaczego akurat 750-960 nm?"
+    Kompromis: ponizej 750 nm sygnal malo zwiazany z glukoza, powyzej 960 nm
+    szum krawedzi detektora, a okolice 900-970 nm to nadton O-H/C-H. (main.py:
+    WAVELENGTH_MIN/MAX)
+
+D8. "Co z wariantami test-leak?"
+    To swiadome eksperymenty na GORNA granice modelu, jawnie oznaczone, NIE
+    raportowane jako uczciwa generalizacja. (main.py: USE_TEST_LEAK)
+
+
+================================================================================
+CZESC 10. ETAP 6 - WYNIKI I WIZUALIZACJE (plik: visualization.py)
+================================================================================
+
+main.py dla kazdego wariantu tworzy osobny folder (wyniki_<opis>) z plikiem
+README.txt opisujacym konfiguracje. Generowane artefakty:
+  - spectra_raw.png          -> surowe widma per stezenie (plot_raw_spectra_*),
+  - spectra_preprocessed.png -> widma po preprocessingu,
+  - pca_scatter.png          -> rzut probek na 2 pierwsze skladowe PCA,
+  - correlation_wavelength.png -> korelacja pasm ze stezeniem,
+  - predictions_<model>.png  -> predykcja vs wartosc prawdziwa,
+  - comparison_table.png / metrics_comparison -> porownanie modeli.
+Dodatkowo w podfolderze "modele" zapisywane sa pliki .txt z metrykami kazdego
+modelu (funkcja save_model_log w main.py): metryki train/test/CV oraz predykcje
+per stezenie.
+
+Jak czytac wyniki:
+  - patrz przede wszystkim na metryki TESTOWE (R2, RMSE, MAE) - to generalizacja,
+  - R2 blisko 1 i niski RMSE = dobrze; R2 ujemne = model gorszy niz zgadywanie
+    sredniej,
+  - porownuj predykcje per stezenie: czy 2%, 6%, 14% trafiane sa blisko prawdy.
+
+
+================================================================================
+CZESC 11. WARIANTY PIPELINE'U (funkcja choose_pipeline_variant w main.py)
+================================================================================
+
+Na starcie program pyta o wariant (1-10). Warianty roznia sie dwoma rzeczami:
+  - N_SUBROIS (liczba okienek per stezenie: 500 / 1000 / 1200 / 1500 / 2000),
+  - czy wlaczony test-leak i ile probek przenosimy.
+Wariant 10 dodatkowo uzywa modelu Voting (SVR+CNN) zamiast samego SVR.
+Kazdy wariant zapisuje wyniki do osobnego folderu z wlasnym README.
+
+Przyklad logiki: wiecej sub-ROI = wiecej danych = potencjalnie lepsza
+generalizacja, ale wolniejszy trening (SVR ma zlozonosc rosnaca z liczba probek).
+
+
+================================================================================
+CZESC 12. CALOSC W 10 ZDANIACH (SCIAGA NA SAM KONIEC)
+================================================================================
+
+1. Kamera hiperspektralna Specim FX10 robi "zdjecie" roztworu glukozy w 448
+   pasmach swiatla -> kostka (650,1024,448). [data_loader.py]
+2. Kalibracja R=(raw-dark)/(white-dark) zamienia surowe liczby na reflektancje
+   niezalezna od jasnosci lampy. [radiometric_calibration]
+3. Z centralnego, dobrze oswietlonego ROI losujemy setki okienek i usredniamy
+   kazde do jednego widma (augmentacja sub-ROI). [extract_subroi_means]
+4. Zostawiamy pasma 750-960 nm (tam jest sygnal glukozy, mniej szumu). [main.py]
+5. Widma standaryzujemy: SNV -> MinMax -> Savitzky-Golay -> pochodna -> PCA.
+   [PreprocessingPipeline]
+6. Dzielimy dane PO STEZENIACH: trening [0,4,8,...], test [2,6,14] - model musi
+   INTERPOLOWAC niewidziane stezenia. [main.py]
+7. Mixup tworzy sztuczne widma posrednich stezen, uczac plynnej interpolacji.
+   [main.py]
+8. Glowny model SVR-RBF (strojony GridSearchCV, oceniany GroupKFold) przewiduje
+   stezenie; reszta modeli sluzy do porownania. [models.py]
+9. Ocena uczciwa: strojenie/CV na danych bez Mixup, finalny trening z Mixup,
+   wlasciwa ocena na niewidzianych stezeniach testowych. [train_and_evaluate]
+10. Wyniki: metryki R2/RMSE/MAE + wykresy w folderze wariantu. [visualization.py]
+
+================================================================================
+KONIEC. Powodzenia na obronie!
+================================================================================

@@ -1,0 +1,319 @@
+================================================================================
+  WYJASNIENIE PLIKU: cnn_model.py
+  Rola w projekcie: MODEL ALTERNATYWNY - 1D siec konwolucyjna dla widm
+================================================================================
+
+CO ROBI TEN PLIK?
+-----------------
+Implementuje siec neuronowa 1D-CNN (Convolutional Neural Network) dostosowana
+do danych spektralnych. W pracy jest modelem POMOCNICZYM - glownym jest SVR.
+Uzyty w VotingRegressor (SVR + CNN) do porownania.
+
+INTUICJA DLACZEGO CNN 1D DLA WIDM:
+  Widmo spektralne = sygnał 1D (intensywnosc w funkcji dlugosci fali)
+  Podobne jak dzwiek czy EKG - mamy 1 wartosc na "czas" (tu: na pasmo).
+
+  CNN 1D uczy sie LOKALNYCH WZORCOW w widmie:
+    - Filtr konwolucji przsuwa sie po pasmach
+    - Wykrywa charakterystyczne ksztalty fragmentow widma
+    - Np. "zbocze absorpcji C-H przy 870 nm"
+
+  Analogia: CNN 2D wykrywa krawedzie w obrazach,
+            CNN 1D wykrywa "krawedzie" w widmie.
+
+JAK JEST UZYWANY:
+  models.py importuje: from cnn_model import CNN1DRegressor
+  Uzywany w _build_cnn() i _build_voting_svr_cnn()
+
+  Klasa CNN1DRegressor jest "sklearn-compatible" - ma fit(), predict(),
+  get_params(), set_params() - wiec dziala z VotingRegressor, CV, clone().
+
+
+================================================================================
+  KLASA: SpectralCNN(nn.Module) - ARCHITEKTURA SIECI
+================================================================================
+
+CO ROBI:
+  Definiuje architekture sieci PyTorch dla danych spektralnych.
+
+ARCHITEKTURA (przeplyw tensora):
+  Wejscie:  (batch, 1, n_features)   <- 1 kanal, n_features dlugosci widma
+       |
+       v Blok 1
+  Conv1d(1 -> n_filters1, kernel=5, padding='same')   <- filtry szukaja wzorcow
+  BatchNorm1d(n_filters1)                              <- normalizacja batcha
+  ReLU                                                 <- nieliniowosa
+  MaxPool1d(2)                                         <- 2x zmniejszenie
+       |
+       v Blok 2
+  Conv1d(n_filters1 -> n_filters2, kernel=5, padding='same')
+  BatchNorm1d(n_filters2)
+  ReLU
+  MaxPool1d(2)
+       |
+       v Czesc gesta
+  Flatten -> Linear(flatten_size -> 64) -> ReLU -> Dropout(0.3)
+       |
+       v Wyjscie
+  Linear(64 -> 1)   <- jedna liczba = przewidziane stezenie
+  squeeze(-1)
+  Ksztalt: (batch,)
+
+KROK PO KROKU __init__:
+------------------------
+
+n_features = 12 (po PCA), n_filters1=32, n_filters2=64, kernel_size=5
+
+LINIA 19: self.conv1 = nn.Conv1d(1, 32, kernel_size=5, padding='same')
+  -> 1 kanal wejsciowy (samo widmo) -> 32 kanalow wyjsciowych (mapy cech)
+  -> kernel_size=5: kazdy filtr "patrzy" na 5 sasiadujacych pasm
+  -> padding='same': wyjscie ma ta sama dlugosc co wejscie (n_features=12)
+  -> Siec uczy sie 32 roznych "wzorcow" dlugosci 5
+
+LINIA 20: self.bn1 = nn.BatchNorm1d(32)
+  -> Normalizacja aktywacji -> stabilizuje i przyspiesza trening
+
+LINIA 21: self.pool1 = nn.MaxPool1d(2)
+  -> Zmniejsza dlugosc o polowe: 12 -> 6
+  -> Bierze maksimum z kazdej pary -> zachowuje najsilniejsze cechy
+
+LINIA 23: self.conv2 = nn.Conv1d(32, 64, kernel_size=5, padding='same')
+  -> 32 -> 64 kanalow; ucz sie bardziej zozonych wzorcow
+  -> Dlugosc: 6 (po pool1)
+
+LINIA 24: self.bn2 = nn.BatchNorm1d(64)
+LINIA 25: self.pool2 = nn.MaxPool1d(2)
+  -> 6 -> 3
+
+LINIA 28: pooled_size = 12 // 4 = 3  <- po dwoch MaxPool(2)
+LINIA 29: self.flatten_size = 64 * 3 = 192
+  -> Rozmiar wektora po splaszczeniu map cech
+
+LINIA 31: self.fc1 = nn.Linear(192, 64)
+LINIA 32: self.dropout = nn.Dropout(0.3)
+  -> Losowe wylaczanie 30% neuronow podczas treningu -> przeciw przeuczeniu
+
+LINIA 33: self.fc2 = nn.Linear(64, 1)
+  -> Ostatnia warstwa: 64 -> 1 liczba (stezenie glukozy)
+
+KROK PO KROKU forward(x) - przyklad:
+--------------------------------------
+
+Wejscie: x.shape = (64, 1, 12)  <- batch 64 probek, 1 kanal, 12 cech PCA
+
+LINIA 37: x = self.pool1(torch.relu(self.bn1(self.conv1(x))))
+  -> conv1: (64, 1, 12) -> (64, 32, 12)  <- 32 mapy cech, dlugosc 12
+  -> bn1:   (64, 32, 12) -> (64, 32, 12) <- normalizacja
+  -> relu:  (64, 32, 12) -> (64, 32, 12) <- nieliniowoosc
+  -> pool1: (64, 32, 12) -> (64, 32, 6)  <- 12 -> 6
+
+LINIA 38: x = self.pool2(torch.relu(self.bn2(self.conv2(x))))
+  -> conv2: (64, 32, 6) -> (64, 64, 6)  <- 64 mapy cech
+  -> bn2, relu: bez zmian ksztaltu
+  -> pool2: (64, 64, 6) -> (64, 64, 3)  <- 6 -> 3
+
+LINIA 39: x = x.view(x.size(0), -1)
+  -> Splaszcz: (64, 64, 3) -> (64, 192)  <- 64*3 = 192
+
+LINIA 40: x = torch.relu(self.fc1(x))
+  -> (64, 192) -> (64, 64)
+
+LINIA 41: x = self.dropout(x)
+  -> Losowo wyzeruj 30% z 64 wartosci (tylko podczas treningu)
+
+LINIA 42: x = self.fc2(x)
+  -> (64, 64) -> (64, 1)
+
+LINIA 43: return x.squeeze(-1)
+  -> (64, 1) -> (64,)  <- jedna predykcja per probka
+
+
+================================================================================
+  KLASA: CNN1DRegressor(BaseEstimator, RegressorMixin) - WRAPPER SKLEARN
+================================================================================
+
+CO ROBI:
+  Opakowuje SpectralCNN w interfejs sklearn:
+    fit(X, y) -> trenuje siec
+    predict(X) -> zwraca predykcje jako numpy array
+  Dodaje early stopping i logike wyboru najlepszych wag.
+
+DLACZEGO KONIECZNE:
+  VotingRegressor, GridSearchCV, clone() z sklearn oczekuja standardowego
+  interfejsu fit/predict/get_params/set_params.
+  PyTorch samo w sobie tego nie ma.
+
+KROK PO KROKU fit(X, y):
+--------------------------
+
+Dane: X.shape = (12000, 12), y = stezenia
+
+LINIA 70: n_features = X.shape[1] = 12
+
+LINIA 71: self.model_ = SpectralCNN(
+    n_features=12, n_filters1=32, n_filters2=64,
+    kernel_size=5, dropout=0.3
+).to(self.device_)
+  -> Tworzy siec PyTorch dla 12 cech wejsciowych
+
+LINIA 77: optimizer = torch.optim.Adam(
+    self.model_.parameters(), lr=0.001, weight_decay=1e-4
+)
+  -> Optymalizator Adam: adaptacyjne tempo uczenia per parametr
+  -> weight_decay=1e-4: regularyzacja L2 (kara za duze wagi)
+
+LINIA 79: scheduler = ReduceLROnPlateau(
+    optimizer, mode='min', factor=0.5, patience=10
+)
+  -> Gdy walidacja nie poprawia sie przez 10 epok -> zmniejsz lr o polowe
+  -> Zapobiega "wymijaniu" minimum
+
+LINIA 82: criterion = nn.MSELoss()
+  -> Funkcja straty = sredni blad kwadratowy
+  -> Minimalizujemy MSE miedzy predykcja a prawdziwym stezeniem
+
+PODZIAL NA WEWNETRZNY TRENING/WALIDACJE:
+LINIA 86: n = 12000
+LINIA 87: indices = np.random.RandomState(42).permutation(12000)
+  -> Potasowane indeksy: [8453, 234, 9876, ...]
+LINIA 88: val_size = max(int(0.15 * 12000), 1) = 1800
+LINIA 89: val_idx = indices[:1800]   <- 1800 probek do walidacji
+           train_idx = indices[1800:] <- 10200 probek do treningu
+  -> Wewnetrzny podzial (brak dostosowywania do zewnetrznego GroupKFold)
+  -> Sluzy TYLKO do monitorowania przeuczenia podczas treningu
+
+LINIA 90-91: X_t = torch.FloatTensor(X[train_idx]).unsqueeze(1)
+  -> Konwersja numpy -> tensor PyTorch
+  -> .unsqueeze(1): (10200, 12) -> (10200, 1, 12)
+  ->   Dodaje wymiar kanalu (CNN oczekuje: batch, kanaly, dlugosc)
+
+LINIA 95: train_loader = DataLoader(train_ds, batch_size=64, shuffle=True)
+  -> Podziel dane na batche po 64 probki
+  -> shuffle=True: tasuj kolejnosc co epoke -> lepsze uczenie
+
+PETLA TRENINGOWA:
+LINIA 102: for epoch in range(200):  <- max 200 epok
+
+  FAZA TRENINGU:
+  LINIA 103: self.model_.train()
+    -> Wlacz tryb treningu (Dropout aktywny, BatchNorm uzywa statystyk batcha)
+
+  LINIA 104: for X_batch, y_batch in train_loader:
+    -> Iteruj po batchach (10200/64 = 160 batchy per epoka)
+
+  LINIA 105: optimizer.zero_grad()
+    -> Wyzeruj gradienty z poprzedniego kroku
+    -> Konieczne - PyTorch akumuluje gradienty
+
+  LINIA 106: pred = self.model_(X_batch)
+    -> Forward pass: oblicz predykcje dla batcha
+    -> pred.shape = (64,)
+
+  LINIA 107: loss = criterion(pred, y_batch)
+    -> MSE miedzy predykcja a prawdziwym stezeniem
+    -> loss = mean((pred - y_batch)^2)
+    -> Np. loss = 15.3 (MSE w [%^2])
+
+  LINIA 108: loss.backward()
+    -> Backpropagation: oblicz gradienty straty
+    -> Ile zmiana kazdego parametru zmieni strate
+
+  LINIA 109: optimizer.step()
+    -> Aktualizuj wagi w kierunku przeciwnym do gradientu
+    -> waga_nowa = waga_stara - lr * gradient
+
+  FAZA WALIDACJI:
+  LINIA 113: self.model_.eval()
+    -> Wylacz Dropout, BatchNorm uzywa zapamietanych statystyk
+
+  LINIA 114: with torch.no_grad():
+    -> Nie obliczaj gradientow (szybciej, mniej pamieci)
+    val_pred = self.model_(X_v)
+    val_loss = criterion(val_pred, y_v).item()
+
+  LINIA 117: scheduler.step(val_loss)
+    -> Poinformuj scheduler o aktualnej stracie walidacyjnej
+    -> Jesli nie poprawia sie przez 10 epok -> zmniejsz lr
+
+  EARLY STOPPING:
+  LINIA 119: if val_loss < best_val_loss:
+    -> Czy to najlepszy wynik do tej pory?
+    best_val_loss = val_loss
+    best_state = {k: v.clone() for k, v in self.model_.state_dict().items()}
+    -> Zapamietaj KOPIE wag z tej epoki (nie referencje!)
+    patience_counter = 0
+  else:
+    patience_counter += 1
+    -> Ile epok bez poprawy
+
+  LINIA 129: if patience_counter >= self.patience (30):
+    -> 30 epok bez poprawy -> zatrzymaj trening
+    break
+
+LINIA 134: if best_state is not None:
+    self.model_.load_state_dict(best_state)
+  -> Przywroc wagi z NAJLEPSZEJ epoki, nie z ostatniej!
+  -> Ostatnia epoka moze byc gorsza (overfitting po early stopping)
+
+KROK PO KROKU predict(X):
+---------------------------
+
+LINIA 139: self.model_.eval()
+  -> Wylacz Dropout (deterministyczne wyniki)
+
+LINIA 140: X_t = torch.FloatTensor(X).unsqueeze(1)
+  -> (n_test, 12) -> (n_test, 1, 12)
+
+LINIA 141: with torch.no_grad():
+    pred = self.model_(X_t).cpu().numpy()
+  -> Forward pass bez gradientow
+  -> .cpu(): przenies z GPU na CPU (tu zawsze CPU)
+  -> .numpy(): konwersja tensor -> numpy array
+
+WYNIK: array shape (n_test,)
+
+
+================================================================================
+  POROWNANIE SVR vs CNN 1D
+================================================================================
+
+                    SVR (RBF)          CNN 1D
+  ─────────────────────────────────────────────────────
+  Czas treningu:    ~5-20 minut        ~10-30 minut
+  R2 (500 subroi):  0.462              0.357
+  Przeuczenie:      umiarkowane        silniejsze
+  Parametrow:       3 (C, eps, gamma)  ~10000 wag sieci
+  Interpretowalnosc: srednia           niska (czarna skrzynka)
+  Skutecznosc:       LEPSZA            gorsza
+
+  Dlaczego SVR wygrywa:
+    - Maly zbior danych (8 stezeń treningowych)
+    - CNN potrzebuje wiecej danych do dobrego generalizowania
+    - SVR z jadrem RBF jest regularyzowany przez C i epsilon
+    - CNN ma sklonnosc do przeuczenia przy malej liczbie unikalnych stezeń
+
+
+================================================================================
+  SKLEARN-COMPATIBILITY: get_params i set_params
+================================================================================
+
+LINIA 145-152: get_params(self, deep=True)
+  -> Zwraca slownik wszystkich hiperparametrow
+  -> Wymog sklearn: GridSearchCV czyta te parametry zeby wiedziec
+     co moze zmieniac
+  -> Np.: {'n_filters1': 32, 'n_filters2': 64, 'lr': 0.001, ...}
+
+LINIA 154-157: set_params(self, **params)
+  -> Ustawia hiperparametry przez slownik
+  -> Uzywa setattr() czyli odpowiednik: self.lr = 0.001
+
+  Te dwie metody razem pozwalaja na:
+    model_copy = clone(model)  <- tworzy nowa instancje z tymi samymi params
+    grid = GridSearchCV(model, {'lr': [0.001, 0.0005]})  <- strojenie
+
+LINIA 159-163: __sklearn_tags__()
+  -> Deklaruje ze to regresor (nie klasyfikator)
+  -> Wymog nowszych wersji sklearn (1.6+)
+  -> VotingRegressor i inne sprawdzaja ten tag zanim uzyja modelu
+
+================================================================================

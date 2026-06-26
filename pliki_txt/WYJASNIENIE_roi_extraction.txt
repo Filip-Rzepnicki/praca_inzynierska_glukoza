@@ -1,0 +1,279 @@
+================================================================================
+  WYJASNIENIE PLIKU: roi_extraction.py
+  Rola w projekcie: ETAP 2 - wycinanie ROI i augmentacja danych sub-ROI
+================================================================================
+
+CO ROBI TEN PLIK?
+-----------------
+Bierze kostke reflektancji (650, 1024, 448) i produkuje macierz probek
+gotowych do modelu (N_SUBROIS, 448). Jest mostem miedzy surowym obrazem
+a danymi uczacymi.
+
+JAK JEST UZYWANY W PROJEKCIE?
+------------------------------
+main.py importuje:
+  from roi_extraction import select_roi_center, extract_pixels,
+                             filter_pixels, extract_subroi_means
+
+Kolejnosc w main.py (dla kazdego stezenia):
+  1. roi = select_roi_center(refl, 200, 400)
+     -> (650,1024,448) -> (200,400,448)
+  2. subroi_means = extract_subroi_means(roi, n_subrois=1500, ...)
+     -> (200,400,448) -> (1500, 448)
+  3. del roi  <- zwolnij pamiec
+
+
+================================================================================
+  FUNKCJA 1: select_roi_center(cube, roi_height=200, roi_width=400)
+================================================================================
+
+CO ROBI:
+  Wycina prostokat 200x400 pikseli ze SRODKA pelnego obrazu.
+
+DLACZEGO SRODEK:
+  - Oświetlenie linii skanowania jest najsilniejsze w centrum
+  - Krawedzie obrazu maja winietowanie (ciemniejsze rogi)
+  - Aberracje optyczne soczewki sa wiksze na brzegach
+  - Ciecz w kuwecie jest jednorodna - kazdy piksel tak samo dobry
+
+KROK PO KROKU na przykladzie:
+-------------------------------
+
+Dane wejsciowe:
+  cube.shape = (650, 1024, 448)
+  roi_height = 200, roi_width = 400
+
+LINIA 38: h, w, b = cube.shape
+  -> h=650, w=1024, b=448
+
+LINIA 41: center_y = 650 // 2 = 325
+LINIA 42: center_x = 1024 // 2 = 512
+
+LINIA 47: y_start = max(0, 325 - 200//2) = max(0, 325-100) = 225
+LINIA 48: y_end   = min(650, 225+200)    = min(650, 425)   = 425
+LINIA 49: x_start = max(0, 512 - 400//2) = max(0, 512-200) = 312
+LINIA 50: x_end   = min(1024, 312+400)   = min(1024, 712)  = 712
+
+LINIA 53: return cube[225:425, 312:712, :]
+  -> Wytnij wiersze 225..424, kolumny 312..711, WSZYSTKIE pasma
+  -> Wynik shape: (200, 400, 448)
+
+Wizualizacja wycinania:
+  Pelny obraz (650 wierszy, 1024 kolumny):
+  ┌───────────────────────────────────────────────┐
+  │ rząd 0                                        │
+  │ ...                                           │
+  │ rząd 225 ┌───────────────────────────────┐   │
+  │           │ ROI: wiersze 225-424          │   │
+  │           │      kolumny 312-711          │   │
+  │           │      (200 x 400 px)           │   │
+  │ rząd 424  └───────────────────────────────┘   │
+  │ ...                                           │
+  │ rząd 649                                      │
+  └───────────────────────────────────────────────┘
+
+WYNIK:
+  Tablica (200, 400, 448) float32
+  80,000 pikseli, kazdy z pelnym widmem 448 pasm
+
+
+================================================================================
+  FUNKCJA 2: extract_pixels(roi)
+================================================================================
+
+CO ROBI:
+  "Spłaszcza" ROI z 3D na 2D - kazdy piksel staje sie osobnym wierszem.
+  STARSZA metoda (teraz uzywamy extract_subroi_means).
+
+KROK PO KROKU:
+--------------
+
+Dane wejsciowe:
+  roi.shape = (200, 400, 448)
+
+LINIA 70: h, w, b = roi.shape -> h=200, w=400, b=448
+
+LINIA 72: return roi.reshape(h * w, b) = roi.reshape(80000, 448)
+
+Przed:     (200, 400, 448)  <- 3D: 200 wierszy, 400 kolumn, 448 pasm
+Po:        (80000, 448)     <- 2D: 80000 pikseli jako osobne probki
+
+Co sie dzieje z pikselami:
+  Piksel (wiersz=0, kol=0) -> staje sie wierszem 0 w wyniku
+  Piksel (wiersz=0, kol=1) -> staje sie wierszem 1
+  ...
+  Piksel (wiersz=199, kol=399) -> staje sie wierszem 79999
+
+Uwaga: TRACIMY informacje o polozeniu piksela (x,y), ale dla modelu
+to nie jest potrzebne - liczy sie tylko widmo.
+
+
+================================================================================
+  FUNKCJA 3: filter_pixels(pixels, min_reflectance=0.01, max_reflectance=1.5)
+================================================================================
+
+CO ROBI:
+  Usuwa "zepsute" piksele - cienie i odbicia lustrzane.
+
+DLACZEGO POTRZEBNE:
+  Nawet po kalibracji zdarzaja sie piksele z bledna reflektancja:
+  - mean_refl < 0.01 : cien / krawedz kuwety / martwy piksel
+  - mean_refl > 1.5  : reflex lustrzany / nasycenie detektora
+  Te piksele nie reprezentuja cechy cieczy i zaburzaja trening.
+
+KROK PO KROKU na przykladzie:
+-------------------------------
+
+Dane wejsciowe:
+  pixels.shape = (80000, 448)
+  Przykladowe wiersze:
+    pixels[0]   = [0.45, 0.46, 0.47, ...]  <- normalny piksel
+    pixels[500] = [0.001, 0.001, 0.002, ...] <- zbyt ciemny (cien)
+    pixels[999] = [1.8, 1.9, 1.7, ...]     <- zbyt jasny (reflex)
+
+LINIA 93: mean_refl = pixels.mean(axis=1)
+  -> Dla kazdego piksela licz srednia po WSZYSTKICH 448 pasmach
+  -> axis=1 = wzdluz pasm (oś pozioma macierzy)
+  -> mean_refl.shape = (80000,)
+  -> mean_refl[0]   = 0.46   <- OK
+  -> mean_refl[500] = 0.0013 <- zbyt malé
+  -> mean_refl[999] = 1.8    <- zbyt duze
+
+LINIA 95: mask = (mean_refl >= 0.01) & (mean_refl <= 1.5)
+  -> mask[0]   = True   (0.46 miedzy 0.01 a 1.5)
+  -> mask[500] = False  (0.0013 < 0.01)
+  -> mask[999] = False  (1.8 > 1.5)
+  -> mask.shape = (80000,) - wartosci True/False
+
+LINIA 96: return pixels[mask]
+  -> Wybierz tylko wiersze gdzie mask=True
+  -> Zwroc np. (78500, 448) - usunięto 1500 "zlych" pikseli
+
+
+================================================================================
+  FUNKCJA 4: extract_subroi_means(roi, n_subrois=50, patch_h=30, patch_w=60,
+                                   random_state=42)
+================================================================================
+
+CO ROBI:
+  Losuje N malych okienek (patchy) z ROI i z kazdego robi JEDNO uśrednione widmo.
+  GLOWNA metoda augmentacji - zamiast 80,000 pikseli daje n_subrois probek.
+
+DLACZEGO NIE UZYWAMY WSZYSTKICH PIKSELI:
+  1. 80,000 pikseli * 11 stezeń = 880,000 probek -> SVR jest za wolny
+  2. Sasiednie piksele sa prawie identyczne (ta sama jednorodna ciecz)
+     -> dublowane informacje, nic nowego nie wnoszą
+  3. Srednia z patcha redukuje szum detektora
+
+KROK PO KROKU na przykladzie:
+-------------------------------
+
+Dane wejsciowe:
+  roi.shape = (200, 400, 448)
+  n_subrois = 1500  (w wariantach 4-5)
+  patch_h = 30, patch_w = 60
+  random_state = 42 + 8 = 50  (dla probki 8%)
+
+LINIA 124: h=200, w=400, b=448
+
+LINIA 128: rng = np.random.RandomState(50)
+  -> Generator losowy z ziarnem 50
+  -> To samo ziarno -> te same patche przy kazdym uruchomieniu
+  -> Rozne stezenia maja rozne ziarna (42+conc) -> rozne patche
+
+LINIA 131: for _ in range(1500):   <- 1500 iteracji
+
+  ITERACJA 1:
+  LINIA 134: y0 = rng.randint(0, 200 - 30 + 1) = rng.randint(0, 171)
+    -> Wylosuj gorny-lewy rog patcha
+    -> Przyklad: y0 = 87
+    -> Zakres 0..170 gwarantuje ze patch (30 wierszy) zmiesci sie w ROI:
+    ->   y0=170, patch konczy sie na wierszu 170+30=200 <= 200 OK
+    ->   y0=171 - patch wychodziłby poza ROI!
+
+  LINIA 135: x0 = rng.randint(0, 400 - 60 + 1) = rng.randint(0, 341)
+    -> Przyklad: x0 = 215
+
+  LINIA 138: patch = roi[87:87+30, 215:215+60, :]
+           = roi[87:117, 215:275, :]
+    -> Wytnij okienko 30x60 pikseli
+    -> patch.shape = (30, 60, 448)
+
+  LINIA 139: patch_pixels = patch.reshape(-1, 448)
+    -> Spłaszcz: (30, 60, 448) -> (1800, 448)
+    -> -1 oznacza "licz automatycznie" = 30*60 = 1800
+
+  LINIA 143: mean_refl = patch_pixels.mean(axis=1)
+    -> Srednia reflektancja kazdego z 1800 pikseli
+    -> mean_refl.shape = (1800,)
+
+  LINIA 144: valid = (mean_refl >= 0.01) & (mean_refl <= 1.5)
+    -> Maska: True dla pikseli w sensownym zakresie
+    -> Przyklad: valid.sum() = 1780 (20 pikseli odrzuconych)
+
+  LINIA 147: means.append(patch_pixels[valid].mean(axis=0))
+    -> patch_pixels[valid].shape = (1780, 448)
+    -> .mean(axis=0) -> srednia po wierszach = (448,)
+    -> Dodaj JEDNO widmo (srednia z 1780 pikseli) do listy
+
+  KONIEC ITERACJI 1 - mamy 1 widmo w liscie means
+
+  ITERACJA 2: y0=45, x0=310 -> inny patch -> inne widmo
+  ITERACJA 3: y0=156, x0=12 -> ...
+  ...
+  ITERACJA 1500: ostatni losowy patch
+
+LINIA 154: return np.array(means)
+  -> Lista 1500 wektorow (448,) -> macierz (1500, 448)
+
+WYNIK:
+  Tablica (1500, 448) float32
+  1500 uśrednionych widm, kazde reprezentuje inny losowy obszar cieczy
+
+POROWNANIE:
+  Bez sub-ROI:     80,000 pikseli (wolno, korelacje)
+  Z sub-ROI 1500:   1,500 probek  (szybko, mniejszy szum, urozmaicone)
+
+
+================================================================================
+  FUNKCJA 5: build_dataset(reflectances, concentrations, ...)
+================================================================================
+
+CO ROBI:
+  Starsza metoda: buduje dataset traktujac kazdy piksel jako osobna probke.
+  NIEUZYWANA w glownym pipeline - zachowana do eksperymentow.
+
+Dziala tak:
+  Dla kazdej kostki -> wytnij ROI -> spłaszcz piksele -> filtruj -> opcjonalnie podprobkuj
+  Sklej wszystkie stezenia w jedna macierz X i wektor etykiet y.
+
+  Przyklad:
+    8 stezeń * ~78000 pikseli = 624,000 probek
+    Ale SVR na 600k probkach dziala bardzo wolno -> dlatego uzywamy sub-ROI
+
+
+================================================================================
+  JAK TE FUNKCJE WSPOLPRACUJA - DIAGRAM
+================================================================================
+
+main.py:
+  refl = radiometric_calibration(...)
+  # refl.shape = (650, 1024, 448)
+         |
+         v
+  roi = select_roi_center(refl, 200, 400)
+  # roi.shape = (200, 400, 448)  <- 80,000 pikseli
+         |
+         v
+  subroi_means = extract_subroi_means(roi, n_subrois=1500, patch_h=30, patch_w=60)
+  # subroi_means.shape = (1500, 448)  <- 1500 probek
+         |
+         v
+  all_pixels.append(subroi_means)  <- zbieraj dla wszystkich stezeń
+         |
+  (po petli po wszystkich stezeniach)
+         v
+  X_raw = np.vstack(all_pixels)
+  # X_raw.shape = (11 * 1500, 448) = (16500, 448)
+
+================================================================================

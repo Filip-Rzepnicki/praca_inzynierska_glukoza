@@ -1,0 +1,397 @@
+================================================================================
+  WYJASNIENIE PLIKU: main.py
+  Rola w projekcie: ORKIESTRATOR - laczy wszystkie moduly w jeden pipeline
+================================================================================
+
+CO ROBI TEN PLIK?
+-----------------
+Glowny skrypt uruchamiajacy caly pipeline od wczytania danych az do zapisu
+wynikow. Importuje i laczy wszystkie pozostale moduly.
+
+URUCHAMIANIE:
+  run_pipeline.bat -> python main.py -> pyta o wariant (1-10) -> uruchamia
+
+IMPORTY Z INNYCH MODULOW:
+  from data_loader import find_sample_dirs, load_sample, radiometric_calibration
+  from roi_extraction import select_roi_center, extract_subroi_means
+  from preprocessing import PreprocessingPipeline, snv, apply_savgol, ...
+  from models import train_and_evaluate
+  from visualization import plot_raw_spectra, plot_predictions, ...
+
+
+================================================================================
+  KONFIGURACJA (linie 42-88)
+================================================================================
+
+STALE KONFIGURACYJNE:
+  DATA_ROOT = "C:/...dane/cukier/cukier"  <- gdzie sa dane
+
+  ROI_HEIGHT = 200, ROI_WIDTH = 400       <- rozmiar centralnego ROI
+
+  WAVELENGTH_MIN = 750.0                  <- selekcja pasm: od 750 nm
+  WAVELENGTH_MAX = 960.0                  <- do 960 nm (~101 pasm)
+
+  SAVGOL_WINDOW = 13, SAVGOL_POLYORDER = 2 <- parametry filtra SavGol
+
+  PCA_VARIANCE = 0.99                     <- zachowaj 99% wariancji w PCA
+  PCA_MAX_COMPONENTS = 45                 <- twardy limit komponentow PCA
+
+  TRAIN_CONCENTRATIONS = [0,4,8,10,12,16,18,20]  <- stezenia do treningu
+  TEST_CONCENTRATIONS  = [2,6,14]                 <- stezenia do testu
+
+  N_SUBROIS = 500             <- ilosc sub-ROI (nadpisywana przez wariant!)
+  SUBROI_PATCH_H = 30         <- wysokosc patcha
+  SUBROI_PATCH_W = 60         <- szerokosc patcha
+
+  N_MIXUP_PER_PAIR = 500      <- ile syntetycznych probek Mixup na pare stezeń
+
+  USE_TEST_LEAK = False        <- czy przenosic probki testowe do treningu
+  N_TEST_LEAK_PER_CONC = 50   <- ile probek per stezenie (gdy USE_TEST_LEAK=True)
+
+
+================================================================================
+  FUNKCJA: choose_pipeline_variant()
+================================================================================
+
+CO ROBI:
+  Pyta uzytkownika ktory wariant uruchomic i NADPISUJE zmienne globalne.
+
+DLACZEGO GLOBALNE:
+  Zmienne N_SUBROIS, OUTPUT_DIR, USE_TEST_LEAK musza byc widoczne
+  w funkcji main() ktora jest wywolywana po choose_pipeline_variant().
+  Uzycie "global" pozwala na modyfikacje z poziomu funkcji.
+
+KROK PO KROKU - wybor wariantu 8:
+-----------------------------------
+
+LINIA 134: global N_SUBROIS, OUTPUT_DIR, LOG_DIR, USE_TEST_LEAK, N_TEST_LEAK_PER_CONC
+  -> Deklaracja ze bedziemy modyfikowac te GLOBALNE zmienne
+
+LINIA 157: choice = input("Wybierz wariant [1/.../10]: ").strip()
+  -> Uzytkownik wpisuje "8"
+
+LINIA 250-264: elif choice == '8':
+    N_SUBROIS = 1000
+    USE_TEST_LEAK = True
+    N_TEST_LEAK_PER_CONC = 300
+    OUTPUT_DIR = "wyniki_1000subroi_testmix900"
+    variant_name = "Wariant 8: ..."
+  -> Ustaw parametry dla wariantu 8:
+  ->   1000 sub-ROI per stezenie
+  ->   test-leak wlaczony, 300 patchy per stezenie testowe
+
+LINIA 298: LOG_DIR = os.path.join(OUTPUT_DIR, "modele")
+  -> Podkatalog "modele" w folderze wyjsciowym
+
+LINIA 303-320: Zapisz plik README.txt z opisem wariantu
+  -> Dokumentacja co bylo uruchamiane i z jakimi parametrami
+
+
+================================================================================
+  FUNKCJA: main() - GLOWNY PIPELINE
+================================================================================
+
+ETAP 1-3: WCZYTANIE DANYCH I KALIBRACJA
+-----------------------------------------
+
+LINIA 344: sample_dirs = find_sample_dirs(DATA_ROOT)
+  -> [(0, 'C:/...p0...'), (2, 'C:/...p2...'), ..., (20, 'C:/...p20...')]
+
+LINIA 354: for conc, sample_dir in sample_dirs:
+  -> Petla po 11 stezeniach (0%, 2%, ..., 20%)
+
+  ITERACJA 1: conc=0, sample_dir='.../p0_...'
+
+  LINIA 357: sample_data = load_sample(sample_dir)
+    -> Wczytuje 3 kostki: raw (650,1024,448), white, dark
+    -> Ladownie ~1.8 GB pamieci
+
+  LINIA 361: refl = radiometric_calibration(
+      sample_data['raw'], sample_data['white'], sample_data['dark']
+  )
+    -> R = (raw - dark) / (white - dark)
+    -> refl.shape = (650, 1024, 448) float32
+
+  LINIA 364: del sample_data
+    -> Zwolnij ~1.8 GB (raw, white, dark juz niepotrzebne)
+
+  LINIA 367-370: roi_viz = refl[cy-50:cy+50, cx-100:cx+100, :]
+                 mean_spectra.append(roi_viz.mean(axis=(0,1)))
+    -> Oblicz srednie widmo ze srodkowego okienka (100x200 px)
+    -> Zapisz do wykresu surowych widm (TYLKO DO WIZUALIZACJI - nie do modelu)
+
+  LINIA 373: roi = select_roi_center(refl, 200, 400)
+    -> Wytnij centralny ROI (200, 400, 448)
+
+  LINIA 374: del refl; gc.collect()
+    -> Zwolnij ~1.2 GB pelnej kostki reflektancji
+    -> gc.collect() wymusza natychmiastowe zwolnienie przez garbage collector
+
+  LINIA 377: subroi_means = extract_subroi_means(
+      roi, n_subrois=1000, patch_h=30, patch_w=60,
+      random_state=42 + int(0)  <- ziarno 42 dla stezenia 0%
+  )
+    -> Wylosuj 1000 losowych patchy 30x60 z ROI
+    -> Usrednij kazdy do jednego widma
+    -> subroi_means.shape = (1000, 448)
+
+  LINIA 384: all_pixels.append(subroi_means)
+  LINIA 385: all_labels.append(np.full(1000, 0, dtype=float32))
+    -> Zapisz probki i etykiety dla stezenia 0%
+
+  ITERACJA 2: conc=2, ziarno=44, subroi_means.shape=(1000,448)
+  ...
+  ITERACJA 11: conc=20, ziarno=62
+
+LINIA 390: X_raw = np.vstack(all_pixels)
+  -> Sklej probki ze wszystkich 11 stezeń
+  -> X_raw.shape = (11000, 448) dla wariantu 8
+
+LINIA 391: y = np.concatenate(all_labels)
+  -> y = [0,0,...,0, 2,2,...,2, ..., 20,20,...,20]
+  -> y.shape = (11000,)
+
+
+ETAP - SELEKCJA PASM:
+----------------------
+
+LINIA 417: band_mask = (wavelengths >= 750.0) & (wavelengths <= 960.0)
+  -> True dla pasm miedzy 750 a 960 nm
+  -> ~101 pasm z 448
+
+LINIA 418: wavelengths = wavelengths[band_mask]
+  -> Wektor dlugosci fal: 448 -> ~101
+
+LINIA 419: X_raw = X_raw[:, band_mask]
+  -> (11000, 448) -> (11000, 101)
+  -> Usun pasma poza zakresem
+
+LINIA 420: mean_spectra = [s[band_mask] for s in mean_spectra]
+  -> Rowniez skroc widma do wizualizacji
+
+
+ETAP 4: PODZIAL TRAIN/TEST
+---------------------------
+
+LINIA 433: train_mask = np.isin(y, [0,4,8,10,12,16,18,20])
+  -> Tablica True/False: True dla probek nalezcych do stezeń treningowych
+  -> train_mask.shape = (11000,)
+
+LINIA 434: test_mask = np.isin(y, [2,6,14])
+  -> True dla stezeń testowych
+
+Przyklad wartosci masek:
+  y:          [0, 0, ..., 2, 2, ..., 4, 4, ..., 6, 6, ...]
+  train_mask: [T, T, ..., F, F, ..., T, T, ..., F, F, ...]
+  test_mask:  [F, F, ..., T, T, ..., F, F, ..., T, T, ...]
+
+WARIANT Z TEST-LEAK (USE_TEST_LEAK=True, N_TEST_LEAK_PER_CONC=300):
+LINIA 437: rng_leak = np.random.RandomState(42 + 100)
+  -> Osobny generator do leakage (oddzielny seed)
+
+LINIA 440: for tc in [2, 6, 14]:
+  conc_indices = np.where(y == tc)[0]
+  -> Znajdz wszystkie indeksy probek stezenia tc
+  -> Dla tc=2: indeksy 1000..1999 (1000 probek stezenia 2%)
+
+  leak_indices = rng_leak.choice(conc_indices, size=300, replace=False)
+  -> Wylosuj 300 z 1000 probek stezenia 2%
+
+  train_mask[leak_indices] = True
+  test_mask[leak_indices] = False
+  -> Przenies 300 probek z "test" do "trening"
+
+  Lacznie: 3 stezenia * 300 probek = 900 probek przeniesiono
+
+LINIA 449: X_train_raw = X_raw[train_mask]
+  -> (8000 oryg + 900 leak, 101) = (8900, 101)
+
+LINIA 451: X_test_raw = X_raw[test_mask]
+  -> (1000-300)*3 = 2100 probek -> (2100, 101)
+
+
+ETAP 4 cd: PREPROCESSING
+--------------------------
+
+LINIA 480: pipeline = PreprocessingPipeline(
+    savgol_window=13, savgol_polyorder=2,
+    pca_variance=0.99, pca_max_components=45
+)
+
+LINIA 487: X_train = pipeline.fit_transform(X_train_raw)
+  -> SNV -> MinMax -> SavGol -> Deriv -> PCA
+  -> (8900, 101) -> (8900, k) gdzie k=10..25
+  -> Uczy scaler, pca_model na danych treningowych
+
+LINIA 488: X_test = pipeline.transform(X_test_raw)
+  -> Stosuje TE SAME parametry (scaler, pca) na testowych
+  -> (2100, 101) -> (2100, k)
+
+LINIA 495: X_train_cv = X_train.copy()
+LINIA 496: y_train_cv = y_train.copy()
+LINIA 497: groups_cv = y_train.copy()
+  -> Kopia przed Mixup - do CV i GridSearchCV
+
+
+ETAP - AUGMENTACJA MIXUP:
+--------------------------
+
+LINIA 503: sorted_train_concs = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20]
+  -> UWZGLEDNIA stezenia z leakage (2%, 6%, 14% tez sa w treningu)!
+  -> effective_train_concs wyliczone z np.unique(y_train)
+
+LINIA 507-518: for i in range(len(sorted_train_concs) - 1):
+  c1, c2 = sorted_train_concs[i], sorted_train_concs[i+1]
+  -> Pary: (0,2), (2,4), (4,6), (6,8), (8,10), (10,12),
+           (12,14), (14,16), (16,18), (18,20) = 10 par
+
+  Dla kazdej pary: 500 syntetycznych probek
+  X_mix = lambda * X_z_c1 + (1-lambda) * X_z_c2
+  y_mix = lambda * c1     + (1-lambda) * c2
+
+  Przyklad dla pary (8%, 10%):
+    lambda = 0.7
+    X_mix = 0.7 * widmo_8% + 0.3 * widmo_10%  <- 8.6% syntetyczne
+    y_mix = 0.7 * 8  + 0.3 * 10 = 8.6
+
+LINIA 519: X_train = np.vstack([X_train_cv, np.array(X_mixup)])
+  -> X_train_cv: (8900, k) oryginalne
+  -> Mixup: (10 par * 500, k) = (5000, k) syntetyczne
+  -> X_train: (13900, k) lacznie
+
+
+ETAP 5: TRENING MODELU SVR
+---------------------------
+
+LINIA 542: results_svr = train_and_evaluate(
+    X_train, y_train,       <- z Mixup (13900 probek)
+    X_test, y_test,         <- testowe (2100 probek)
+    model_type='svr',
+    X_cv=X_train_cv,        <- bez Mixup (8900 probek)
+    y_cv=y_train_cv,
+    groups_cv=groups_cv     <- stezenia jako grupy
+)
+  -> GridSearchCV na X_cv z GroupKFold
+  -> Finalny trening na X_train (z Mixup)
+  -> Predykcje dla X_test
+  -> Metryki RMSE, R2, MAE
+
+LINIA 546: save_model_log(results_svr, LOG_DIR)
+  -> Zapisz wyniki do pliku .txt w folderze "modele/"
+
+
+ETAP 6: WIZUALIZACJA WYNIKOW
+------------------------------
+
+LINIA 743: for res in all_results:
+    plot_predictions(res, OUTPUT_DIR)
+  -> Wykres: prawdziwe vs przewidywane stezenia
+
+LINIA 746: plot_comparison_table(all_results, OUTPUT_DIR)
+  -> Tabela porownawcza wszystkich modeli
+
+LINIA 747: plot_all_models_comparison(all_results, OUTPUT_DIR)
+  -> Wykres zbiorczy
+
+PODSUMOWANIE W TERMINALU:
+  Wypisuje tabele z metrykami treningowymi i testowymi
+  Pokazuje najlepszy model
+
+
+================================================================================
+  FUNKCJA: save_model_log(results, log_dir)
+================================================================================
+
+CO ROBI:
+  Zapisuje wyniki modelu do pliku .txt (np. "svr_rbf.txt").
+
+KROK PO KROKU:
+--------------
+
+LINIA 96: safe_name = 'SVR (RBF)'.lower().replace(' ', '_')...
+  -> "svr_rbf"
+
+LINIA 97: log_path = "wyniki_wariant8/modele/svr_rbf.txt"
+
+Format zapisywanego pliku:
+  Model: SVR (RBF)
+  ==================================================
+  --- ZBIOR TRENINGOWY ---
+    RMSE: 1.126282
+    R2: 0.968455
+  --- ZBIOR TESTOWY ---
+    RMSE: 2.156000
+    R2: 0.813000
+  --- CROSS-VALIDATION ---
+    RMSE: 3.8 +/- 1.2
+  --- PREDYKCJE PER STEZENIE (TEST) ---
+    2.0% -> pred: 4.2 +/- 2.1
+    6.0% -> pred: 6.8 +/- 1.9
+   14.0% -> pred: 13.8 +/- 1.5
+
+
+================================================================================
+  PELNY DIAGRAM PRZEPŁYWU main.py
+================================================================================
+
+  main.py
+    |
+    +--> choose_pipeline_variant()  <- wybor wariantu 1-10
+    |    Ustawia: N_SUBROIS, USE_TEST_LEAK, OUTPUT_DIR
+    |
+    +--> PETLA po 11 stezeniach [0,2,4,...,20]:
+    |    |
+    |    +--> load_sample()          data_loader.py
+    |    +--> radiometric_calibration()
+    |    +--> del sample_data         <- zwolnij RAM
+    |    +--> select_roi_center()     roi_extraction.py
+    |    +--> del refl + gc.collect() <- zwolnij RAM
+    |    +--> extract_subroi_means()
+    |    +--> all_pixels.append()
+    |
+    +--> X_raw = np.vstack(all_pixels)    (16500, 448)
+    +--> Selekcja pasm 750-960nm:         (16500, 101)
+    |
+    +--> Podzial train/test po stezeniach
+    |    (+opcjonalny test-leak)
+    |
+    +--> PreprocessingPipeline.fit_transform(X_train_raw)  preprocessing.py
+    +--> PreprocessingPipeline.transform(X_test_raw)
+    |    Wynik: X_train(n,k), X_test(m,k)  k = 10..25
+    |
+    +--> Kopiuj X_train_cv = X_train.copy() (PRZED mixup)
+    |
+    +--> Mixup: syntez probki miedzy sasiednimi stezeniami
+    |    X_train = X_train_cv + mixup_samples
+    |
+    +--> train_and_evaluate(X_train, ..., X_cv=X_train_cv)  models.py
+    |    |
+    |    +--> GridSearchCV(SVR) na X_cv + GroupKFold(5)
+    |    +--> kfold_cross_validation na X_cv
+    |    +--> model.fit(X_train)  <- z mixup
+    |    +--> model.predict(X_test)
+    |    +--> metryki RMSE, R2, MAE
+    |
+    +--> save_model_log()  <- zapisz wyniki .txt
+    +--> plot_predictions()  <- zapisz wykresy .png
+
+
+================================================================================
+  10 WARIANTOW PIPELINE - CO SIE ROZNI
+================================================================================
+
+Wariant 1:  N_SUBROIS=500,  leak=NIE  -> baseline, szybki
+Wariant 2:  N_SUBROIS=1000, leak=NIE  -> wiecej augmentacji
+Wariant 3:  N_SUBROIS=500,  leak=TAK, 50/stez  -> 150 probek leak
+Wariant 4:  N_SUBROIS=1500, leak=NIE  -> NAJLEPSZY uczciwy wynik (R2=0.482)
+Wariant 5:  N_SUBROIS=2000, leak=NIE  -> nasycenie augmentacji
+Wariant 6:  N_SUBROIS=1000, leak=TAK, 100/stez -> 300 probek leak
+Wariant 7:  N_SUBROIS=1000, leak=TAK, 150/stez -> 450 probek leak
+Wariant 8:  N_SUBROIS=1000, leak=TAK, 300/stez -> NAJLEPSZY test-leak (R2=0.813)
+Wariant 9:  N_SUBROIS=1200, leak=TAK, 400/stez -> 1200 probek leak
+Wariant 10: N_SUBROIS=1200, leak=TAK, 400/stez -> Voting SVR+CNN
+
+Reszta kodu (preprocessing, kalibracja, selekcja pasm, Mixup)
+jest IDENTYCZNA we wszystkich wariantach.
+
+================================================================================

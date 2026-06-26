@@ -1,0 +1,376 @@
+================================================================================
+  WYJASNIENIE PLIKU: data_loader.py
+  Rola w projekcie: ETAP 1 - wczytanie surowych danych z dysku i kalibracja
+================================================================================
+
+CO ROBI TEN PLIK?
+-----------------
+Wczytuje surowe pliki z kamery hiperspektralnej (.raw + .hdr) i przetwarza je
+na fizyczną wielkosc - reflektancję. Bez tego modulu reszta kodu nie ma danych.
+
+JAK JEST UŻYWANY W PROJEKCIE?
+------------------------------
+main.py importuje z niego 3 funkcje:
+  from data_loader import find_sample_dirs, load_sample, radiometric_calibration
+
+Kolejnosc uzycia w main.py:
+  1. find_sample_dirs()     -> znajdz foldery 11 stezeń (p0, p2, p4, ... p20)
+  2. load_sample()          -> wczytaj raw + white + dark dla jednego stezenia
+  3. radiometric_calibration() -> przelicz na reflektancje
+
+================================================================================
+  FORMAT PLIKOW WEJSCIOWYCH - co dostaje ten modul
+================================================================================
+
+Kamera zapisuje 3 pliki dla kazdej probki:
+
+  scan.raw         - surowe dane (binarny, uint16)
+  WHITEREF_xxx.raw - biala referencja (panel o ~100% odbiciu)
+  DARKREF_xxx.raw  - ciemna referencja (zasłonieta soczewka)
+
+Kazdy .raw ma odpowiadajacy .hdr (plik tekstowy z opisem struktury):
+
+  Przyklad .hdr:
+  ┌─────────────────────────────────────┐
+  │ ENVI                                │
+  │ samples = 1024                      │  <- liczba pikseli w poziomie
+  │ lines = 650                         │  <- liczba pikseli w pionie
+  │ bands = 448                         │  <- liczba pasm spektralnych
+  │ data type = 12                      │  <- uint16
+  │ interleave = bil                    │  <- format zapisu
+  │ Wavelength = {400.21, 401.45, ...}  │  <- dlugosc fali per pasmo
+  └─────────────────────────────────────┘
+
+Bez .hdr nie wiadomo jak "ciag bajtow" w .raw podzielić na wymiary.
+
+
+================================================================================
+  FUNKCJA 1: parse_hdr(hdr_path)
+================================================================================
+
+CO ROBI:
+  Czyta plik .hdr (tekstowy) i zwraca slownik Python z parametrami.
+
+KIEDY UZYWANA:
+  Wywolywana wewnatrz load_raw_cube() - zanim wczytamy dane binarne,
+  musimy wiedziec ile linii/pasm/probek ma plik.
+
+KROK PO KROKU na przykladzie:
+-------------------------------
+
+Plik .hdr zawiera:
+  samples = 1024
+  lines = 650
+  Wavelength = {
+    400.21, 401.45, 402.69
+  }
+
+LINIA 44:  with open(hdr_path, 'r') as f:
+           content = f.read()
+  -> Wczytuje caly plik jako jeden dlugi tekst (string)
+  -> content = "ENVI\nsamples = 1024\nlines = 650\n..."
+
+LINIA 51:  pattern = r'(\w[\w\s]*?)\s*=\s*\{([^}]*)\}'
+  -> Wzorzec regex szukajacy "klucz = { wartosci }"
+  -> (\w[\w\s]*?) - dopasowuje nazwe klucza np. "Wavelength"
+  -> \{([^}]*)\} - dopasowuje zawartosc klamr
+
+LINIA 52:  for match in re.finditer(pattern, content, re.DOTALL):
+  -> Szuka wszystkich dopasowań w tekscie
+  -> re.DOTALL pozwala '.' dopasowac znaki nowej linii (multiline)
+
+  Dopasowanie dla "Wavelength = { 400.21, 401.45, ... }":
+    match.group(1) = "Wavelength"
+    match.group(2) = "400.21, 401.45, 402.69"
+
+LINIA 55-58: if ',' in value:
+             metadata[key] = [float(v.strip()) for v in value.split(',')]
+  -> Sa przecinki -> lista wartosci
+  -> "400.21, 401.45" -> [400.21, 401.45]
+  -> metadata['Wavelength'] = [400.21, 401.45, ..., 998.76]
+
+LINIA 67-82: for line in content.split('\n'):
+  -> Parsuje linie bez klamr, np. "samples = 1024"
+  -> parts = ["samples ", " 1024"]
+  -> key = "samples", value = "1024"
+  -> int("1024") = 1024
+  -> metadata['samples'] = 1024
+
+WYNIK:
+  metadata = {
+    'samples': 1024,
+    'lines': 650,
+    'bands': 448,
+    'data type': 12,
+    'interleave': 'bil',
+    'Wavelength': [400.21, 401.45, ..., 998.76]
+  }
+
+
+================================================================================
+  FUNKCJA 2: load_raw_cube(raw_path, hdr_path)
+================================================================================
+
+CO ROBI:
+  Wczytuje binarny plik .raw i przeksztalca go w tablice NumPy (Y, X, pasmo).
+
+KIEDY UZYWANA:
+  Wywolywana wewnatrz load_sample() trzykrotnie:
+  raz dla raw, raz dla white, raz dla dark.
+
+KROK PO KROKU na przykladzie:
+-------------------------------
+
+Zalozmy: lines=650, bands=448, samples=1024
+
+LINIA 98:  meta = parse_hdr(hdr_path)
+  -> Pobierz wymiary z .hdr
+  -> samples=1024, bands=448, lines=650
+
+LINIA 107: data = np.fromfile(raw_path, dtype=np.uint16)
+  -> Wczytaj CALY plik binarny jako 1D tablice uint16
+  -> Liczba elementow: 650 * 448 * 1024 = 298,803,200
+  -> data.shape = (298803200,)   <- jeden dlugi ciag liczb
+
+LINIA 111: expected_size = 650 * 448 * 1024 = 298803200
+  -> Sprawdz czy plik ma tyle danych ile oczekujemy
+  -> Zabezpieczenie przed uszkodzonymi plikami
+
+FORMAT BIL wyjasnienie:
+  BIL = Band Interleaved by Line
+  Dane na dysku sa ulozone: dla kazdej linii -> wszystkie pasma -> wszystkie piksele
+
+  Linia 0: [piksel(0,0,pasmo0), piksel(0,0,pasmo1), ..., piksel(0,1023,pasmo447)]
+  Linia 1: [piksel(1,0,pasmo0), piksel(1,0,pasmo1), ..., piksel(1,1023,pasmo447)]
+  ...
+  Wiec naturalny ksztalt to: (lines, bands, samples) = (650, 448, 1024)
+
+LINIA 122: data = data.reshape((lines, bands, samples))
+  -> Zmien ksztalt z (298803200,) na (650, 448, 1024)
+  -> Teraz data[linia, pasmo, piksel_x]
+
+LINIA 129: data = np.transpose(data, (0, 2, 1))
+  -> Zamien osie: (650, 448, 1024) -> (650, 1024, 448)
+  -> Dlaczego? Bo chcemy data[y, x, pasmo] - bardziej intuicyjne
+  -> data[325, 512, :] = widmo srodkowego piksela (wszystkie 448 pasm)
+
+WYNIK:
+  Tablica ksztalt (650, 1024, 448) dtype=uint16
+  Rozmiar: 650 * 1024 * 448 * 2 bajty = ~598 MB
+
+
+================================================================================
+  FUNKCJA 3: load_sample(sample_dir)
+================================================================================
+
+CO ROBI:
+  Wczytuje kompletna probke - trzy kostki (raw, white, dark) + dlugosc fali.
+
+KIEDY UZYWANA:
+  W main.py wewnatrz petli po stezeniach:
+    sample_data = load_sample(sample_dir)
+
+KROK PO KROKU na przykladzie:
+-------------------------------
+
+Folder probki: p8_2026-04-01_11-45-00/capture/
+  Pliki w folderze:
+    - scan_20260401_114500.raw      <- pomiar wlasciwy
+    - scan_20260401_114500.hdr
+    - WHITEREF_scan_001.raw         <- biala referencja
+    - WHITEREF_scan_001.hdr
+    - DARKREF_scan_001.raw          <- ciemna referencja
+    - DARKREF_scan_001.hdr
+
+LINIA 152: files = os.listdir(capture_dir)
+  -> Lista wszystkich plikow w folderze capture/
+
+LINIA 153: raw_files = [f for f in files
+                        if f.endswith('.raw') and
+                        not f.startswith(('WHITEREF', 'DARKREF'))]
+  -> Filtruj: tylko .raw ktore NIE zaczynaja sie od WHITEREF/DARKREF
+  -> raw_files = ['scan_20260401_114500.raw']
+
+LINIA 154: white_files = [f for f in files
+                          if f.startswith('WHITEREF') and f.endswith('.raw')]
+  -> white_files = ['WHITEREF_scan_001.raw']
+
+LINIA 155: dark_files = [f for f in files
+                         if f.startswith('DARKREF') and f.endswith('.raw')]
+  -> dark_files = ['DARKREF_scan_001.raw']
+
+LINIA 162: raw_name = 'scan_20260401_114500.raw'.replace('.raw', '')
+         = 'scan_20260401_114500'
+  -> Nazwa bez rozszerzenia, potrzebna do zlozenia sciezki do .hdr
+
+LINIE 167-178: Wczytaj trzy kostki przez load_raw_cube()
+  -> raw_cube:   (650, 1024, 448) uint16 - pomiar wlasciwy
+  -> white_cube: (N_w, 1024, 448) uint16 - zwykle mniej linii niz 650
+  -> dark_cube:  (N_d, 1024, 448) uint16 - zwykle mniej linii niz 650
+
+LINIA 183: wavelengths = np.array(metadata.get('Wavelength', []))
+  -> [400.21, 401.45, ..., 998.76] - 448 wartosci [nm]
+
+WYNIK slownik:
+  {
+    'raw':        tablica (650, 1024, 448),
+    'white':      tablica (N_white, 1024, 448),
+    'dark':       tablica (N_dark, 1024, 448),
+    'wavelengths': tablica [400.21, ..., 998.76],
+    'metadata':   slownik z innymi parametrami
+  }
+
+
+================================================================================
+  FUNKCJA 4: radiometric_calibration(raw, white, dark)
+================================================================================
+
+CO ROBI:
+  Przelicza surowe zliczenia detektora (DN) na fizyczną reflektancje [0..1].
+
+DLACZEGO POTRZEBNA:
+  Kamera mierzy LICZBE FOTONOW, nie reflektancje. Ta liczba zalezy od:
+  - jasnosci lampy (zmienia sie z temperatura, z czasem)
+  - szumu elektronicznego detektora
+  Reflektancja jest niezalezna od tych czynnikow.
+
+WZOR:
+  R = (I_raw - I_dark) / (I_white - I_dark)
+
+  Gdzie:
+    I_raw   = pomiar probki (np. 15000 DN)
+    I_dark  = tlo detektora (np. 200 DN) - szum bez oswietlenia
+    I_white = panel 100% odbicia (np. 60000 DN)
+
+  R = (15000 - 200) / (60000 - 200) = 14800 / 59800 = 0.247
+
+  Interpretacja: probka odbija 24.7% swiatla
+
+KROK PO KROKU:
+--------------
+
+LINIA 218: white_mean = white.astype(np.float32).mean(axis=0, keepdims=True)
+  -> Konwersja na float32 (uint16 nie mozna dzielic)
+  -> .mean(axis=0) -> usrednij po osi Y (liniach)
+  ->   Dlaczego? White referencja to jednorodny panel, kazda linia taka sama.
+  ->   Usredniamy po ~30-50 liniach -> eliminujemy szum
+  -> keepdims=True zachowuje wymiar: (N_white, 1024, 448) -> (1, 1024, 448)
+  ->   Pozwala NumPy "rozciagnac" do (650, 1024, 448) przez broadcasting
+
+LINIA 219: dark_mean = dark.astype(np.float32).mean(axis=0, keepdims=True)
+  -> Tak samo dla ciemnej referencji
+  -> (N_dark, 1024, 448) -> (1, 1024, 448)
+
+LINIA 222: raw_f = raw.astype(np.float32)
+  -> Konwersja pomiaru na float32
+
+LINIA 225: denominator = white_mean - dark_mean
+  -> Zakres dynamiczny detektora dla kazdego (kolumna, pasmo)
+  -> shape: (1, 1024, 448)
+  -> Np. white_mean[0,512,200] = 60000, dark_mean[0,512,200] = 200
+  ->   denominator[0,512,200] = 59800
+
+LINIA 227: denominator = np.where(np.abs(denominator) < 1e-6, 1e-6, denominator)
+  -> Ochrona przed dzieleniem przez zero
+  -> Jesli denominator prawie zero (martwy piksel) -> zamien na 1e-6
+  -> Unikamy NaN i Inf w wyniku
+
+LINIA 231: reflectance = (raw_f - dark_mean) / denominator
+  -> Broadcasting: NumPy rozciaga (1, 1024, 448) do (650, 1024, 448)
+  -> Kazda z 650 linii pomiaru jest kalibrowana tym samym profilem
+  -> Wynik: reflektancja (650, 1024, 448) float32
+
+LINIA 236: reflectance = np.clip(reflectance, 0.0, 2.0)
+  -> Przytnij do [0, 2]
+  -> Szum moze dac ujemne wartosci lub >1 (odbicia lustrzane)
+  -> Zakres [0, 2] zamiast [0, 1] bo dopuszczamy lekkie przekroczenia
+
+WYNIK:
+  Tablica (650, 1024, 448) float32
+  Wartosci ~[0.0, 1.5] dla typowej probki cieczy
+  reflectance[y, x, pasmo] = wspolczynnik odbicia piksela (x,y) dla danego pasma
+
+
+================================================================================
+  FUNKCJA 5: find_sample_dirs(data_root)
+================================================================================
+
+CO ROBI:
+  Skanuje katalog z danymi, znajduje foldery probek i wyciaga stezenia z nazw.
+
+KROK PO KROKU:
+--------------
+
+Struktura folderow:
+  dane/cukier/cukier/
+    p0_2026-04-01_10-54-36/     <- stezenie 0%
+    p2_2026-04-01_11-05-10/     <- stezenie 2%
+    p4_2026-04-01_11-15-44/     <- stezenie 4%
+    ...
+    p20_2026-04-01_13-02-55/    <- stezenie 20%
+
+LINIA 252: for entry in os.listdir(data_root):
+  -> entry = "p0_2026-04-01_10-54-36", "p2_...", "p4_...", itd.
+
+LINIA 255: if not os.path.isdir(full_path): continue
+  -> Pomijamy pliki - interesuja nas tylko podfoldery
+
+LINIA 258: match = re.match(r'^p(\d+)_', entry)
+  -> Wzorzec: "p" + cyfry + "_" na poczatku nazwy
+  -> r'^p(\d+)_' : ^ = poczatek, p = litera p, (\d+) = cyfry (grupujemy),
+  ->   _ = znak podkreslenia
+  -> "p8_2026..." -> match.group(1) = "8" -> concentration = 8
+
+LINIA 265: samples.sort(key=lambda x: x[0])
+  -> Sortuj po stezeniu (klucz to pierwsza wartosc tupli)
+  -> [(0, sciezka0), (2, sciezka2), (4, sciezka4), ..., (20, sciezka20)]
+
+WYNIK:
+  [(0, 'C:/...p0_...'), (2, 'C:/...p2_...'), ..., (20, 'C:/...p20_...')]
+
+
+================================================================================
+  PRZEBIEG PELNY - PRZYKLAD Z MAIN.PY
+================================================================================
+
+  # 1. Znajdz foldery
+  sample_dirs = find_sample_dirs("C:/dane/cukier/cukier/")
+  # -> [(0, 'C:/...p0...'), (2, 'C:/...p2...'), ..., (20, 'C:/...p20...')]
+
+  # 2. Dla kazdego stezenia (petla w main.py):
+  for conc, sample_dir in sample_dirs:
+    # -> conc=0, sample_dir="C:/...p0_2026..."
+
+    # 3. Wczytaj probke
+    sample_data = load_sample(sample_dir)
+    # -> {'raw': (650,1024,448), 'white': (30,1024,448), ...}
+
+    # 4. Kalibracja
+    refl = radiometric_calibration(
+        sample_data['raw'], sample_data['white'], sample_data['dark']
+    )
+    # -> (650, 1024, 448) float32, wartosci ~[0, 1.5]
+
+    del sample_data  # zwolnij ~1.8 GB RAM
+    # -> teraz mamy tylko refl (~1.2 GB) zamiast raw+white+dark
+
+  # Nastepnie: roi_extraction.py przejmuje kostke 'refl'
+
+================================================================================
+  ZARZADZANIE PAMIECIA RAM
+================================================================================
+
+Problem: 1 probka (raw + white + dark) = 3 * 650*1024*448*2B = ~1.8 GB
+         11 stezeń * 1.8 GB = ~20 GB - za duzo!
+
+Rozwiazanie w main.py:
+  1. Wczytaj load_sample() -> ~1.8 GB
+  2. Wykonaj kalibracje -> ~1.2 GB (float32 zamiast uint16)
+  3. DEL sample_data -> zwolnij surowe kostki (-1.8 GB)
+  4. Wytnij ROI (200x400) i zrob sub-ROI -> ~kilka MB
+  5. DEL refl -> zwolnij ~1.2 GB
+  6. gc.collect() -> wymusz zwolnienie pamieci przez garbage collector
+
+  Efekt: maksymalnie ~2.5 GB w jednym momencie zamiast ~20 GB
+
+================================================================================
